@@ -2,6 +2,8 @@
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -11,6 +13,9 @@ import recovery
 
 
 def powershell_command(arguments):
+    # PowerShell also treats typographic single quotes as delimiters.
+    if any(any(ch in str(arg) for ch in "‘’‚‛") for arg in arguments):
+        raise ValueError("Unsupported PowerShell quote in hook argument")
     return "& " + " ".join("'" + str(argument).replace("'", "''") + "'" for argument in arguments)
 
 
@@ -21,11 +26,24 @@ def install(path, events, provider, backup_root):
     hooks = data.setdefault("hooks", {})
     arguments = [sys.executable, str(Path(__file__).with_name("continuity.py")),
                  "hook", "--provider", provider]
-    command = subprocess.list2cmdline(arguments)
+    if os.name == "nt":
+        # The fallback may run under cmd.exe or Bash. Refuse ambiguous
+        # expansion/quoting characters even inside double quotes.
+        if any(not (ch.isalnum() or ch in " ._-:/\\()'") for arg in arguments for ch in arg):
+            raise ValueError("Unsupported shell characters in Windows hook path or provider")
+        command = " ".join('"' + arg + '"' for arg in arguments)
+    else:
+        command = shlex.join(arguments)
+    legacy = subprocess.list2cmdline(arguments)
+    portable = f'"python.exe" "continuity.py" hook --provider {provider}'
     for event in events:
         groups = hooks.setdefault(event, [])
         matching = [handler for group in groups for handler in group.get("hooks", [])
-                    if "continuity.py" in handler.get("command", "") and " hook " in handler.get("command", "")]
+                    if handler.get("type") == "command"
+                    and handler.get("command") in (command, legacy, portable)]
+        for handler in matching:
+            if handler["command"] == legacy:
+                handler["command"] = command
         if not matching:
             handler = {"type": "command", "command": command, "timeout": 60}
             groups.append({"hooks": [handler]})

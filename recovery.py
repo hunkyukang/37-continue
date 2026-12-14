@@ -1,6 +1,7 @@
 """Local-first recovery. No model or network is required to save a checkpoint."""
 import argparse
 from collections import deque
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -8,6 +9,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import uuid
 
 
@@ -97,12 +99,29 @@ def discover(home=None):
 
 def atomic_write(path, text):
     path = Path(path)
-    temp = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
-    with temp.open("w", encoding="utf-8", newline="\n") as stream:
-        stream.write(text)
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temp, path)
+    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, path)
+    except BaseException:
+        Path(temp).unlink(missing_ok=True)
+        raise
+
+
+def unlinked(path):
+    """Require a canonical absolute path, including all existing ancestors."""
+    path = Path(path)
+    try:
+        if path.is_symlink() or path.resolve() != path:
+            raise ValueError("Unsafe linked path")
+    except RuntimeError as exc:
+        raise ValueError("Symlink loop") from exc
+    return path
 
 
 def state_path(state=None, project=None):
@@ -124,7 +143,7 @@ def checkpoint(project, transcript=None, state=None, expected_session=None):
     key = hashlib.sha256(os.path.normcase(str(project)).encode()).hexdigest()[:16]
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:8]
     folder = state / key / stamp
-    folder.mkdir(parents=True)
+    unlinked(folder).mkdir(parents=True)
     git_state = "Git unavailable or directory is not a Git repository."
     try:
         proc = subprocess.run(["git", "-C", str(project), "status", "--short", "--branch"],
@@ -137,19 +156,24 @@ def checkpoint(project, transcript=None, state=None, expected_session=None):
                 git_state += "\nHEAD: " + head.stdout.strip() + "\n"
     except (OSError, subprocess.TimeoutExpired):
         pass
-    atomic_write(folder / "git-status.txt", git_state)
+    atomic_write(unlinked(folder) / "git-status.txt", git_state)
     previous = None
+    note_path = project / "SESSION.md"
     try:
-        previous = (project / "SESSION.md").read_text(encoding="utf-8-sig")
+        before = unlinked(note_path).lstat()
+        if not note_path.is_file() or before.st_nlink != 1:
+            raise ValueError("Unsafe project note")
+        try:
+            content = note_path.read_text(encoding="utf-8-sig")
+        except UnicodeError:
+            warnings.append("SESSION.md is not UTF-8; unreadable characters replaced in the copy. Original unchanged.")
+            content = unlinked(note_path).read_text(encoding="utf-8-sig", errors="replace")
+        if not os.path.samestat(before, unlinked(note_path).lstat()):
+            raise ValueError("Project note replaced while reading")
+        previous = content
     except FileNotFoundError:
         pass
-    except UnicodeError:
-        warnings.append("SESSION.md is not UTF-8; unreadable characters replaced in the copy. Original unchanged.")
-        try:
-            previous = (project / "SESSION.md").read_text(encoding="utf-8-sig", errors="replace")
-        except OSError:
-            warnings.append("SESSION.md could not be read; previous-note copy unavailable.")
-    except OSError:
+    except (OSError, ValueError):
         warnings.append("SESSION.md could not be read; previous-note copy unavailable.")
     if previous is not None:
         atomic_write(folder / "SESSION.previous.md", previous)
@@ -178,10 +202,21 @@ def checkpoint(project, transcript=None, state=None, expected_session=None):
     return folder
 
 
+@dataclass(frozen=True)
+class ReviewedExport(os.PathLike):
+    """Keep the audit path but send the validated snapshot without reopening it."""
+    path: Path
+    text: str
+
+    def __fspath__(self):
+        return str(self.path)
+
+
 def summarize(folder, helper, reviewed_input, timeout=120):
     """Optional external model; never replaces the deterministic or last good notes."""
-    folder = Path(folder)
-    context = Path(reviewed_input).read_text(encoding="utf-8-sig")
+    folder = unlinked(Path(folder).absolute())
+    context = (reviewed_input.text if isinstance(reviewed_input, ReviewedExport)
+               else Path(reviewed_input).read_text(encoding="utf-8-sig"))
     if not context.strip() or len(context) > 80000:
         raise ValueError("Reviewed input must contain 1..80000 characters")
     prompt = ("한국어 60줄 이내 인수인계 초안을 작성하라. 목표/현재 상태/남은 작업/핵심 경로. "
@@ -203,7 +238,7 @@ def summarize(folder, helper, reviewed_input, timeout=120):
         status = "invalid_encoding"
     except (OSError, subprocess.TimeoutExpired):
         status = "failed_or_timeout"
-    data = json.loads((folder / "metadata.json").read_text(encoding="utf-8"))
+    data = json.loads(unlinked(folder / "metadata.json").read_text(encoding="utf-8"))
     data["model_status"] = status
     atomic_write(folder / "metadata.json", json.dumps(data, ensure_ascii=False, indent=2))
     return status

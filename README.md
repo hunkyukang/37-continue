@@ -42,13 +42,15 @@ python continuity.py latest --project <프로젝트 경로>
 ## 개인정보와 보안
 
 - 체크포인트와 인수인계 파일에는 프로젝트 절대 경로와 전사문 일부가 들어갈 수 있다. 로컬 상태 디렉터리에만 저장되며, 이 저장소로 올라가지 않는다.
-- 외부 요약(GLM 등)은 기본 꺼져 있다. `--glm-input`으로 사용자가 직접 검토한 export 파일만 전송되며, 원문 로그 자동 업로드 경로는 없다.
+- 원자적으로 저장하는 파일은 지원되는 OS에서 생성 시점부터 권한을 `0600`으로 제한한다. 체크포인트 경로의 심볼릭 링크를 거부하며, 프로젝트의 `SESSION.md`가 링크이면 복사하지 않고 경고를 기록한다. 상태 디렉터리는 다른 사용자가 변경할 수 없는 곳에 둔다.
+- 외부 요약은 기본적으로 꺼져 있다. 일회성 `recovery.py --glm --glm-input`에는 직접 검토한 파일을 지정한다. 자동 요약의 `approve-export`는 기본적으로 문자열 필드 `goal`, `current_state`, `next_steps`만 허용하고 검토한 JSON의 SHA-256을 저장한다. 내용 변경 시 또는 이전 버전에서 승인한 경우 다시 승인해야 한다.
+- `--allow-future-edits`를 사용하면 이후 편집도 전송할 수 있다. Python 함수 `approve_export`는 호환성을 위해 이 동작이 기본이며, 내용을 고정하려면 `allow_future_edits=False`를 지정한다. 경로, 상위 디렉터리 식별자, OS가 제공하는 소유자 정보를 확인하고 링크를 거부한다. 같은 소유자의 일반 파일 교체도 편집으로 인정하므로 신뢰하는 사람만 쓸 수 있는 위치를 사용한다. 변경본 전송 전 표준 오류에 경고하고 요약 결과에 `export_changed`를 기록한다.
 - 손상된 상태 파일은 원본 바이트를 보존한 채 복구를 시도한다.
 - 버그 신고에 체크포인트 파일을 첨부할 때는 경로와 전사문 발췌가 포함될 수 있으니 먼저 확인하라.
 
 ## 검증 상태
 
-- 회귀 테스트 76개. Linux에서 74개 통과, 1개 스킵, Windows 전용(pwsh 필요) 2개는 Linux에서 실행 불가.
+- `python3 -m unittest test_recovery test_continuity`로 84개를 실행했다. Linux에서 81개 통과, 1개 스킵, 2개는 `pwsh`가 없어 오류가 발생했다. 임시 디렉터리는 Git 작업 트리 밖에 있어야 한다.
 - 훅·예약 작업 신규 설치 경로는 깨끗한 Windows 환경에서 아직 검증되지 않았다.
 
 ## 라이선스
@@ -94,13 +96,15 @@ python continuity.py latest --project <project path>
 ## Privacy and security
 
 - Checkpoints may contain absolute project paths and transcript excerpts. They stay in the local state directory and are never committed here.
-- External summarization is off by default; only a user-reviewed `--glm-input` export file is sent.
+- Atomic writes use owner-only permissions (`0600`) from creation where supported. Checkpoint paths reject symlinks. A linked project `SESSION.md` is skipped with a warning. Keep state private because path checks cannot prevent every concurrent directory swap.
+- External summarization is off by default. For a one-time `recovery.py --glm --glm-input` request, review the input file yourself. For queued summaries, `continuity.py approve-export` pins the SHA-256 of the validated JSON by default. Only the three string fields `goal`, `current_state`, and `next_steps` are allowed. Review and approve again after changes or when upgrading from an older approval.
+- Use `--allow-future-edits` to include subsequent edits. The Python function `approve_export` retains this behavior by default for compatibility. Pass `allow_future_edits=False` to pin the content. Both modes reject links and check the path, parent directory identity and OS-reported owner. Editable approval accepts same-owner regular file replacements so editors can save atomically. Anyone able to make such edits could cause new text to be sent. Keep the export in a trusted directory. The worker warns on stderr before sending changed content and records `export_changed` in the summary result.
 - Corrupt state files are recovered while preserving the original bytes.
 - Before attaching a checkpoint to a bug report, check it for paths and transcript excerpts.
 
 ## Verification status
 
-- 76 regression tests: 74 pass on Linux, 1 skipped, 2 Windows-only (need `pwsh`).
+- `python3 -m unittest test_recovery test_continuity` ran 84 tests on Linux. 81 passed, 1 skipped and 2 errored because `pwsh` was unavailable. The temporary directory must be outside Git worktrees.
 - Fresh hook/scheduled-task installation on a clean Windows machine is not yet verified.
 
 ## License

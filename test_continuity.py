@@ -34,6 +34,131 @@ class ContinuityTests(unittest.TestCase):
                                     "next_steps": "next synthetic step"}), encoding="utf-8")
         return path
 
+    @unittest.skipUnless(sys.platform != "win32", "POSIX shell")
+    def test_hook_paths_are_literal_and_unrelated_commands_are_preserved(self):
+        path = self.base / "hooks.json"
+        fake = {"type": "command", "command": "echo continuity.py hook --provider openai"}
+        c.write(path, {"hooks": {"Stop": [{"hooks": [fake]}]}})
+        directory = self.base / "O'Brien $(touch INJECTED); & `touch INJECTED`"
+        directory.mkdir()
+        (directory / "continuity.py").write_text("import sys; print(sys.argv[1:])")
+        with patch.object(install_hooks, "__file__", str(directory / "install_hooks.py")):
+            install_hooks.install(path, ("Stop",), "openai", self.base / "backup")
+        groups = c.read(path)["hooks"]["Stop"]
+        self.assertEqual(groups[0]["hooks"], [fake])
+        command = groups[1]["hooks"][0]["command"]
+        result = subprocess.run(["sh", "-c", command], cwd=self.base, capture_output=True, text=True)
+        self.assertFalse((self.base / "INJECTED").exists())
+        self.assertEqual(result.stdout.strip(), "['hook', '--provider', 'openai']")
+
+    @unittest.skipUnless(c.os.name == "posix", "POSIX permissions")
+    def test_atomic_write_restricts_existing_file_and_temporary(self):
+        path = self.export()
+        path.chmod(0o644)
+        replace = c.os.replace
+        def publish(temp, target):
+            self.assertEqual(Path(temp).stat().st_mode & 0o777, 0o600)
+            replace(temp, target)
+        with patch("recovery.os.replace", side_effect=publish):
+            c.recovery.atomic_write(path, "private")
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    def test_cli_requires_reapproval_after_export_change(self):
+        export = self.export()
+        with patch.object(sys, "argv", ["continuity.py", "approve-export", "--project", str(self.project),
+                                        "--export", str(export), "--state", str(self.state), "--provider", "zai"]):
+            c.main()
+        c.save(self.bind(), self.state)
+        job = next((self.state / "pending").glob("*.json"))
+        c.write(export, dict(c.read(export), goal="changed"))
+        with patch("recovery.summarize") as helper:
+            self.assertEqual(c.process_summary(job, self.state), "export_reapproval_required")
+            helper.assert_not_called()
+
+    def test_editable_export_warns_and_audits_only_curated_edits(self):
+        export = self.export()
+        c.approve_export(self.project, export, "zai", self.state)
+        c.save(self.bind(), self.state)
+        job = next((self.state / "pending").glob("*.json"))
+        data = dict(c.read(export), goal="updated")
+        with patch("recovery.summarize", return_value="failed") as helper:
+            c.write(export, dict(data, raw="private"))
+            with self.assertRaises(ValueError):
+                c.process_summary(job, self.state)
+            helper.assert_not_called()
+            c.write(export, data)
+            with patch("sys.stderr", new_callable=io.StringIO) as output:
+                c.process_summary(job, self.state)
+            self.assertIn("changed curated export", output.getvalue())
+            self.assertTrue(c.read(next((self.state / "summary-results").glob("*.json")))["export_changed"])
+            helper.assert_called_once()
+
+    def test_export_snapshot_survives_audit_file_replacement(self):
+        export = self.export()
+        c.approve_export(self.project, export, "zai", self.state)
+        c.save(self.bind(), self.state)
+        job = next((self.state / "pending").glob("*.json"))
+        summarize = c.recovery.summarize
+        def swap(folder, helper, snapshot):
+            Path(snapshot).write_text("UNREVIEWED")
+            return summarize(folder, helper, snapshot)
+        with patch("recovery.summarize", side_effect=swap), patch("recovery.subprocess.run") as run:
+            run.return_value = subprocess.CompletedProcess([], 1, "", "")
+            c.process_summary(job, self.state)
+            self.assertNotIn("UNREVIEWED", run.call_args.kwargs["input"])
+            self.assertIn("synthetic goal", run.call_args.kwargs["input"])
+
+    def link(self, path, target):
+        try:
+            path.symlink_to(target, target_is_directory=target.is_dir())
+        except OSError as exc:
+            self.skipTest(str(exc))
+
+    def test_editable_export_rejects_symlink_and_replaced_parent(self):
+        directory = self.base / "exports"
+        directory.mkdir()
+        export = directory / "approved.json"
+        other = self.export()
+        c.write(export, c.read(other))
+        c.approve_export(self.project, export, "zai", self.state)
+        c.save(self.bind(), self.state)
+        job = next((self.state / "pending").glob("*.json"))
+        export.unlink()
+        self.link(export, other)
+        with patch("recovery.summarize") as helper:
+            with self.assertRaises(ValueError):
+                c.process_summary(job, self.state)
+            with self.assertRaises(ValueError):
+                c.approve_export(self.project, export, "zai", self.state)
+            directory.rename(self.base / "old")
+            c.write(export, c.read(other))
+            with self.assertRaises(ValueError):
+                c.process_summary(job, self.state)
+            helper.assert_not_called()
+
+    def test_checkpoint_bucket_cannot_redirect_writes(self):
+        self.state.mkdir()
+        self.link(self.state / c.project_key(self.project), self.project)
+        with self.assertRaises(ValueError):
+            c.recovery.checkpoint(self.project, state=self.state)
+        self.assertEqual(list(self.project.iterdir()), [])
+
+    def test_linked_project_note_skipped_and_linked_checkpoint_note_rejected(self):
+        self.link(self.project / "SESSION.md", self.transcript)
+        binding = self.bind()
+        folder = c.save(binding, self.state)
+        self.assertFalse((folder / "SESSION.previous.md").exists())
+        self.assertTrue(c.read(folder / "metadata.json")["warnings"])
+        note = folder / "SESSION.md"
+        note.unlink()
+        self.link(note, self.transcript)
+        with self.assertRaises(ValueError):
+            c.latest(self.project, self.state)
+        with self.assertRaises(ValueError):
+            c.save(binding, self.state)
+        with self.assertRaises(ValueError):
+            c.process_summary(next((self.state / "pending").glob("*.json")), self.state)
+
     def test_binding_rejects_wrong_session_and_project(self):
         with self.assertRaises(ValueError):
             c.register(self.project, self.transcript, "session-B", "openai", self.state)

@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import time
@@ -104,18 +105,25 @@ def register(project, transcript, session, provider, state=None, lock_timeout=0)
     return path
 
 
+def checked_checkpoint(path, bucket):
+    folder = recovery.unlinked(path)
+    if folder.parent != bucket or not recovery.unlinked(folder / "SESSION.md").is_file():
+        raise ValueError("Invalid or incomplete checkpoint")
+    for name in ("metadata.json", "SESSION.ai-draft.md", "handoff-input.json"):
+        recovery.unlinked(folder / name)
+    return folder
+
+
 def latest(project, state=None):
     project = Path(project).resolve(strict=True)
     state = recovery.state_path(state, project)
     pointer = state / project_key(project) / "latest.json"
-    if not pointer.exists():
+    if not recovery.unlinked(pointer).exists():
         return None
     data = read(pointer)
-    folder = Path(data["checkpoint"]).resolve(strict=True)
-    if folder.parent != pointer.parent or os.path.normcase(data["project"]) != os.path.normcase(str(project)):
+    folder = checked_checkpoint(data["checkpoint"], pointer.parent)
+    if os.path.normcase(data["project"]) != os.path.normcase(str(project)):
         raise ValueError("Invalid checkpoint pointer")
-    if not (folder / "SESSION.md").is_file():
-        raise ValueError("Incomplete checkpoint")
     return folder
 
 
@@ -149,14 +157,14 @@ def publish_pointer(project, folder, session):
 def last_good_summary(project, state=None):
     project = Path(project).resolve(strict=True)
     pointer = root(state) / project_key(project) / "last-good-summary.json"
-    if not pointer.exists():
+    if not recovery.unlinked(pointer).exists():
         candidates = []
         for metadata in pointer.parent.glob("*/metadata.json"):
             try:
-                if metadata.resolve(strict=True).parent.parent != pointer.parent:
+                if recovery.unlinked(metadata).parent.parent != pointer.parent:
                     continue
                 details = read(metadata)
-                draft = (metadata.parent / "SESSION.ai-draft.md").resolve(strict=True)
+                draft = recovery.unlinked(metadata.parent / "SESSION.ai-draft.md")
                 if (details.get("model_status") in ("draft_created", "draft_reused_same_export")
                         and os.path.normcase(details["project"]) == os.path.normcase(str(project))
                         and draft.parent.parent == pointer.parent and draft.is_file()):
@@ -168,7 +176,7 @@ def last_good_summary(project, state=None):
         draft = max(candidates, key=lambda candidate: candidate[0])[1]
         return Path(remember_summary(project, draft.parent, None, state)["draft"])
     record = read(pointer)
-    draft = Path(record["draft"]).resolve(strict=True)
+    draft = recovery.unlinked(record["draft"])
     if (os.path.normcase(record["project"]) != os.path.normcase(str(project))
             or draft.parent.parent != pointer.parent or draft.name != "SESSION.ai-draft.md" or not draft.is_file()):
         raise ValueError("Invalid last-good summary pointer")
@@ -180,7 +188,7 @@ def last_good_summary(project, state=None):
 
 
 def remember_summary(project, folder, digest, state):
-    draft = folder / "SESSION.ai-draft.md"
+    draft = recovery.unlinked(folder / "SESSION.ai-draft.md")
     content = draft.read_bytes()
     content_hash = hashlib.sha256(content).hexdigest()
     bucket = root(state) / project_key(project)
@@ -221,9 +229,7 @@ def preserve_corrupt_queue(pending, state):
 
 
 def queue_checkpoint(binding_path, item, state):
-    folder = Path(item["checkpoint"]).resolve(strict=True)
-    if folder.parent != state / project_key(item["project"]) or not (folder / "SESSION.md").is_file():
-        raise ValueError("Invalid checkpoint for queue recovery")
+    folder = checked_checkpoint(item["checkpoint"], state / project_key(item["project"]))
     pending = state / "pending" / (binding_path.stem + ".json")
     expected = {"binding": str(binding_path), "checkpoint": str(folder)}
     if pending.is_symlink():
@@ -281,19 +287,47 @@ def save(binding_path, state=None, force=False, lock_timeout=0):
             return folder
 
 
-def approve_export(project, export_file, provider, state=None):
-    """Approve one curated JSON file's fields, including future edits to it."""
+def approve_export(project, export_file, provider, state=None, *, allow_future_edits=True):
+    """Keep the Python API's editable exports. The CLI opts into pinning by default."""
     project = Path(project).resolve(strict=True)
-    export_file = Path(export_file).resolve(strict=True)
-    clean_export(export_file)
+    export_file = Path(export_file).absolute()
+    text, identity = export_snapshot(export_file)
     state = recovery.state_path(state, project)
-    write(state / "policies" / (project_key(project) + ".json"),
-          {"project": str(project), "file": str(export_file), "provider": provider,
-           "fields": ["goal", "current_state", "next_steps"], "approved": True})
+    path = recovery.unlinked(state / "policies" / (project_key(project) + ".json"))
+    write(path, {"project": str(project), "file": str(export_file), "provider": provider,
+                 "fields": ["goal", "current_state", "next_steps"], "approved": True,
+                 "identity": identity, "allow_future_edits": allow_future_edits,
+                 "approved_sha256": hashlib.sha256(text.encode()).hexdigest()})
+
+
+def export_snapshot(path):
+    path = recovery.unlinked(Path(path).absolute())
+    parent = path.parent.stat()
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+        raise ValueError("Export must be a regular file with a single link")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "r", encoding="utf-8-sig") as stream:
+        opened = os.fstat(stream.fileno())
+        if not os.path.samestat(before, opened):
+            raise ValueError("Export replaced while opening")
+        data = json.load(stream)
+        after = os.fstat(stream.fileno())
+    if (not os.path.samestat(after, recovery.unlinked(path).lstat())
+            or not os.path.samestat(parent, path.parent.stat())
+            or opened.st_mtime_ns != after.st_mtime_ns or opened.st_size != after.st_size
+            or after.st_nlink != 1):
+        raise ValueError("Export changed while reading")
+    # Atomic saves replace the inode. Bind the directory and owner across edits.
+    identity = [str(path), parent.st_dev, parent.st_ino, after.st_uid]
+    return curated_text(data), identity
 
 
 def clean_export(path):
-    data = read(path)
+    return export_snapshot(path)[0]
+
+
+def curated_text(data):
     fields = ("goal", "current_state", "next_steps")
     if not isinstance(data, dict) or set(data) != set(fields):
         raise ValueError("Export must contain only goal, current_state, next_steps")
@@ -307,7 +341,7 @@ def clean_export(path):
 
 def read_policy(project, state):
     path = root(state) / "policies" / (project_key(project) + ".json")
-    if not path.exists():
+    if not recovery.unlinked(path).exists():
         return None
     policy = read(path)
     if policy.get("approved") is not True:
@@ -316,6 +350,9 @@ def read_policy(project, state):
             or os.path.normcase(policy["project"]) != os.path.normcase(str(Path(project).resolve()))
             or not isinstance(policy.get("file"), str) or not policy["file"]
             or not Path(policy["file"]).is_absolute()
+            or not isinstance(policy.get("approved_sha256"), str)
+            or len(policy["approved_sha256"]) != 64
+            or not isinstance(policy.get("allow_future_edits"), bool)
             or policy.get("provider") not in ("openai", "zai", "unknown")
             or policy.get("fields") != ["goal", "current_state", "next_steps"]):
         raise ValueError("Invalid approved export policy")
@@ -326,25 +363,28 @@ def process_summary(job, state=None):
     state = root(state)
     task = read(job)
     item = read(task["binding"]) if "binding" in task else task
-    folder = Path(task["checkpoint"]).resolve(strict=True)
     expected = state / project_key(item["project"])
-    if folder.parent != expected:
-        raise ValueError("Summary checkpoint mismatch")
+    folder = checked_checkpoint(task["checkpoint"], expected)
     policy = read_policy(item["project"], state)
     if policy is None:
         return "not_approved"
     if (not policy.get("approved") or policy["project"] != item["project"]
             or policy["provider"] != "zai" or item["provider"] != "openai"):
         return "provider_not_independent_or_unknown"
-    text = clean_export(policy["file"])
+    text, identity = export_snapshot(policy["file"])
+    if identity != policy.get("identity"):
+        raise ValueError("Export location or owner changed; approve again")
+    changed = hashlib.sha256(text.encode()).hexdigest() != policy["approved_sha256"]
+    if changed and not policy["allow_future_edits"]:
+        return "export_reapproval_required"
     digest = key(text)
     marker = state / "summary-results" / (key(item["project"] + digest) + ".json")
-    if marker.exists():
+    if recovery.unlinked(marker).exists():
         prior = read(marker)
         if prior.get("status") == "draft_created":
             if not all(prior.get(field) for field in ("draft", "draft_sha256", "input_digest")):
                 return "legacy_success_unverifiable"
-            draft = Path(prior["draft"]).resolve(strict=True)
+            draft = recovery.unlinked(prior["draft"])
             if (draft != expected / ("summary-" + digest) / "SESSION.ai-draft.md"
                     or prior["input_digest"] != digest):
                 raise ValueError("Summary artifact/input mismatch")
@@ -360,11 +400,14 @@ def process_summary(job, state=None):
             return "draft_reused_same_export"
         return "already_attempted"
     # Write ahead: power loss must not cause repeated remote calls.
-    write(marker, {"status": "attempting", "checkpoint": str(folder)})
+    if changed:
+        print("Sending changed curated export under future-edits approval", file=sys.stderr)
+    write(marker, {"status": "attempting", "checkpoint": str(folder), "export_changed": changed})
     export = folder / "handoff-input.json"
     recovery.atomic_write(export, text)
-    status = recovery.summarize(folder, Path.home() / ".claude/scripts/glm.py", export)
-    record = {"status": status, "checkpoint": str(folder)}
+    status = recovery.summarize(folder, Path.home() / ".claude/scripts/glm.py",
+                                recovery.ReviewedExport(export, text))
+    record = {"status": status, "checkpoint": str(folder), "export_changed": changed}
     if status == "draft_created":
         record.update(remember_summary(item["project"], folder, digest, state))
     write(marker, record)
@@ -393,7 +436,10 @@ def hook(payload, provider, state=None):
             print("Continue last-good summary pointer unavailable.", file=sys.stderr)
         try:
             policy = read_policy(project, state)
-            if policy is not None:
+            if policy is not None and not policy["allow_future_edits"]:
+                print("Continue export pinned: changes to " + policy["file"] +
+                      " require review and a new approve-export before sending.")
+            elif policy is not None:
                 print("Continue export approved: maintain the curated JSON file " + policy["file"] +
                       " with only goal/current_state/next_steps at meaningful milestones. "
                       "It is sent to the approved external provider. Exclude credentials, raw dialogue, "
@@ -446,6 +492,8 @@ def main():
     parser.add_argument("--session")
     parser.add_argument("--provider", choices=("openai", "zai", "unknown"), default="unknown")
     parser.add_argument("--export", type=Path)
+    parser.add_argument("--allow-future-edits", action="store_true",
+                        help="Approve future changes to the three curated export fields")
     parser.add_argument("--state", type=Path)
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--interval", type=int, default=60)
@@ -457,7 +505,8 @@ def main():
         folder = latest(args.project or Path.cwd(), state)
         print(str(folder / "SESSION.md") if folder else "No checkpoint for this project")
     elif args.action == "approve-export":
-        approve_export(args.project, args.export, args.provider, state)
+        approve_export(args.project, args.export, args.provider, state,
+                       allow_future_edits=args.allow_future_edits)
     elif args.action == "summarize":
         # Explicit project-only summary request; no guessed transcript/session.
         project = args.project.resolve(strict=True)
