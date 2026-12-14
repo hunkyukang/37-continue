@@ -234,11 +234,18 @@ def preserve_corrupt_queue(pending, state):
             raise ValueError("Queue backup content conflict")
         return
     temporary = backup.with_name(backup.name + "." + str(os.getpid()) + "-" + str(time.time_ns()) + ".tmp")
-    with temporary.open("xb") as stream:
-        stream.write(content)
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temporary, backup)
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, backup)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def queue_checkpoint(binding_path, item, state):
