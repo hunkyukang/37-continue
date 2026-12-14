@@ -1,0 +1,806 @@
+import io
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import sys
+import time
+import threading
+import unittest
+from unittest.mock import patch
+
+import continuity as c
+import install_hooks
+
+
+class ContinuityTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.project = self.base / "project 한글 space"
+        self.project.mkdir()
+        self.state = self.base / "state"
+        self.transcript = self.base / "test.jsonl"
+        self.transcript.write_text(json.dumps({"type": "session_meta", "payload": {
+            "cwd": str(self.project), "id": "session-A"}}) + "\n", encoding="utf-8")
+
+    def bind(self, provider="openai"):
+        return c.register(self.project, self.transcript, "session-A", provider, self.state)
+
+    def export(self):
+        path = self.base / "approved.json"
+        path.write_text(json.dumps({"goal": "synthetic goal", "current_state": "tested",
+                                    "next_steps": "next synthetic step"}), encoding="utf-8")
+        return path
+
+    def test_binding_rejects_wrong_session_and_project(self):
+        with self.assertRaises(ValueError):
+            c.register(self.project, self.transcript, "session-B", "openai", self.state)
+        with self.assertRaises(ValueError):
+            c.register(self.base, self.transcript, "session-A", "openai", self.state)
+        self.assertFalse(self.state.exists())
+
+    def test_hook_install_preserves_existing_settings_and_is_idempotent(self):
+        path = self.base / "claude" / "settings.json"
+        previous = {"model": "keep-current", "hooks": {"Stop": [
+            {"hooks": [{"type": "command", "command": "existing-hook"}]}]}}
+        c.write(path, previous)
+        backups = self.base / "backups"
+        self.assertTrue(install_hooks.install(path, ("SessionStart", "Stop"), "unknown", backups))
+        after = c.read(path)
+        self.assertEqual(after["model"], "keep-current")
+        self.assertEqual(after["hooks"]["Stop"][0], previous["hooks"]["Stop"][0])
+        self.assertFalse(install_hooks.install(path, ("SessionStart", "Stop"), "unknown", backups))
+        self.assertEqual(c.read(backups / "claude-settings.json"), previous)
+
+    def test_explicit_summary_queues_only_project_without_guessing_transcript(self):
+        with patch.object(sys, "argv", ["continuity.py", "summarize", "--project", str(self.project),
+                                       "--state", str(self.state), "--provider", "openai"]), \
+                patch("recovery.discover", side_effect=AssertionError("No guessed session")):
+            c.main()
+        job = c.read(next((self.state / "pending").glob("manual-*.json")))
+        self.assertEqual(job["project"], str(self.project))
+        self.assertNotIn("binding", job)
+        self.assertTrue((self.project / ".continue/latest.json").exists())
+
+    def test_codex_install_repairs_windows_command_without_duplicate_hooks(self):
+        path = self.base / "codex" / "hooks.json"
+        existing = {"type": "command", "command": '"python.exe" "continuity.py" hook --provider openai',
+                    "timeout": 60}
+        c.write(path, {"hooks": {"Stop": [{"hooks": [existing]}]}})
+        backups = self.base / "backups"
+        self.assertTrue(install_hooks.install(path, ("Stop",), "openai", backups))
+        after = c.read(path)["hooks"]["Stop"][0]["hooks"]
+        self.assertEqual(len(after), 1)
+        self.assertEqual(after[0]["command"], existing["command"])
+        self.assertTrue(after[0]["commandWindows"].startswith("& '"))
+        self.assertFalse(install_hooks.install(path, ("Stop",), "openai", backups))
+
+    def test_windows_command_preserves_spaces_unicode_and_apostrophes(self):
+        expected = "한글 O'Brien space"
+        command = install_hooks.powershell_command([
+            sys.executable, "-c", "import json,sys; print(json.dumps(sys.argv[1:]))", expected])
+        result = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", command],
+                                capture_output=True, timeout=15, **c.recovery.hidden_process())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), [expected])
+
+    def test_existing_project_notes_and_foreign_pointer_are_preserved(self):
+        original = self.project / "SESSION.md"
+        original.write_text("USER_NOTES", encoding="utf-8")
+        c.write(self.project / ".continue/latest.json", {"other_app": "preserve"})
+        folder = c.save(self.bind(), self.state)
+        self.assertEqual(original.read_text(), "USER_NOTES")
+        self.assertEqual(c.read(self.project / ".continue/latest.json"), {"other_app": "preserve"})
+        self.assertTrue(c.read(folder / "metadata.json")["warnings"])
+
+    def test_repeat_save_deduplicates_and_new_changes_rearm(self):
+        binding = self.bind()
+        one = c.save(binding, self.state)
+        self.assertIsNone(c.save(binding, self.state))
+        with self.transcript.open("a", encoding="utf-8") as stream:
+            stream.write('{"type":"event_msg","payload":{"type":"synthetic"}}\n')
+        two = c.save(binding, self.state)
+        self.assertNotEqual(one, two)
+        self.assertEqual(c.latest(self.project, self.state), two)
+
+    def test_reregister_does_not_lose_signature(self):
+        binding = self.bind()
+        c.save(binding, self.state)
+        self.bind()
+        self.assertIsNone(c.save(binding, self.state))
+
+    def test_restart_preserves_checkpoint_and_pointer(self):
+        binding = self.bind()
+        folder = c.save(binding, self.state)
+        c.cycle(self.state)
+        self.assertEqual(c.latest(self.project, self.state), folder)
+        pointer = c.read(self.project / ".continue/latest.json")
+        self.assertEqual(pointer["checkpoint"], str(folder))
+        self.assertFalse((self.project / "SESSION.md").exists())
+
+    def test_pointer_is_ignored_by_git(self):
+        subprocess.run(["git", "init", str(self.project)], capture_output=True, check=True)
+        c.save(self.bind(), self.state)
+        result = subprocess.run(["git", "-C", str(self.project), "status", "--porcelain"],
+                                capture_output=True, text=True, check=True)
+        self.assertEqual(result.stdout, "")
+
+    def test_no_policy_means_no_network_helper(self):
+        binding = self.bind()
+        c.save(binding, self.state)
+        job = next((self.state / "pending").glob("*.json"))
+        with patch("recovery.summarize", side_effect=AssertionError("not approved")):
+            self.assertEqual(c.process_summary(job, self.state), "not_approved")
+
+    def test_same_provider_or_unknown_never_calls_helper(self):
+        c.approve_export(self.project, self.export(), "zai", self.state)
+        for provider in ("zai", "unknown"):
+            c.save(self.bind(provider), self.state, force=True)
+            job = next((self.state / "pending").glob("*.json"))
+            with patch("recovery.summarize", side_effect=AssertionError("not independent")):
+                self.assertEqual(c.process_summary(job, self.state), "provider_not_independent_or_unknown")
+
+    def test_approved_export_excludes_raw_log_and_previous_session(self):
+        (self.project / "SESSION.md").write_text("PRIVATE_SESSION", encoding="utf-8")
+        with self.transcript.open("a") as stream:
+            stream.write('{"secret":"PRIVATE_RAW_LOG"}\n')
+        c.approve_export(self.project, self.export(), "zai", self.state)
+        folder = c.save(self.bind(), self.state)
+        job = next((self.state / "pending").glob("*.json"))
+        captured = []
+        def fake(folder, helper, export):
+            captured.append(Path(export).read_text(encoding="utf-8"))
+            return "failed_or_timeout"
+        with patch("recovery.summarize", side_effect=fake):
+            self.assertEqual(c.process_summary(job, self.state), "failed_or_timeout")
+            self.assertEqual(c.process_summary(job, self.state), "already_attempted")
+        self.assertEqual(len(captured), 1)
+        self.assertIn("synthetic goal", captured[0])
+        self.assertNotIn("PRIVATE", captured[0])
+        self.assertTrue((folder / "SESSION.md").exists())
+
+    def test_export_rejects_extra_fields(self):
+        path = self.export()
+        data = c.read(path)
+        data["transcript"] = "secret"
+        c.write(path, data)
+        with self.assertRaises(ValueError):
+            c.approve_export(self.project, path, "zai", self.state)
+
+    def test_one_broken_binding_does_not_block_others(self):
+        binding = self.bind()
+        c.write(self.state / "bindings" / "broken.json", {"project": "missing"})
+        c.cycle(self.state)
+        self.assertTrue(c.read(binding)["checkpoint"])
+        self.assertTrue(c.read(self.state / "worker-status.json")["errors"])
+
+    def test_sessionstart_supplies_previous_checkpoint_without_resume(self):
+        folder = c.save(self.bind(), self.state)
+        payload = {"hook_event_name": "SessionStart", "cwd": str(self.project),
+                   "session_id": "session-A", "transcript_path": str(self.transcript)}
+        with patch("sys.stdout", new_callable=io.StringIO) as output:
+            c.hook(payload, "openai", self.state)
+        self.assertIn(str(folder / "SESSION.md"), output.getvalue())
+
+    def test_stopfailure_forces_immediate_save_even_unchanged(self):
+        first = c.save(self.bind(), self.state)
+        c.hook({"hook_event_name": "StopFailure", "cwd": str(self.project),
+                "session_id": "session-A", "transcript_path": str(self.transcript)},
+               "openai", self.state)
+        self.assertNotEqual(first, c.latest(self.project, self.state))
+
+    def test_two_sessions_same_project_have_separate_bindings_and_pointers(self):
+        one = self.bind()
+        other = self.base / "other.jsonl"
+        other.write_text(json.dumps({"cwd": str(self.project), "sessionId": "session-B"}) + "\n")
+        two = c.register(self.project, other, "session-B", "unknown", self.state)
+        c.save(one, self.state)
+        c.save(two, self.state)
+        self.assertNotEqual(one, two)
+        self.assertTrue((self.project / ".continue" / (c.key("session-A") + ".json")).exists())
+        self.assertTrue((self.project / ".continue" / (c.key("session-B") + ".json")).exists())
+
+    def test_pointer_failure_keeps_local_checkpoint(self):
+        with patch("continuity.publish_pointer", side_effect=ValueError("unsafe")):
+            folder = c.save(self.bind(), self.state)
+        self.assertTrue((folder / "SESSION.md").exists())
+        self.assertTrue(c.read(folder / "metadata.json")["warnings"])
+
+    def test_retired_entry_never_starts_or_kills_session(self):
+        script = Path(c.__file__).parent / "poller/codex-limit-resume.ps1"
+        result = subprocess.run(["pwsh", "-NoProfile", "-File", str(script), "-SessionId", "test"],
+                                capture_output=True, **c.recovery.hidden_process())
+        self.assertEqual(result.returncode, 0)
+        self.assertNotIn("Stop-Process", script.read_text())
+        self.assertNotIn("Start-Process", script.read_text())
+
+    def test_lock_contention_does_not_overwrite_checkpoint(self):
+        binding = self.bind()
+        folder = c.save(binding, self.state)
+        with c.lock(self.state / "locks" / (binding.stem + ".lock")):
+            with self.assertRaises(OSError):
+                c.save(binding, self.state, force=True)
+        self.assertEqual(c.latest(self.project, self.state), folder)
+
+    def test_same_project_wrong_session_replacement_rejected_in_stream(self):
+        binding = self.bind()
+        original = c.validate
+        def replace_after_validate(*args):
+            result = original(*args)
+            self.transcript.write_text(json.dumps({"cwd": str(self.project), "sessionId": "OTHER"}) + "\n")
+            return result
+        with patch("continuity.validate", side_effect=replace_after_validate):
+            with self.assertRaises(ValueError):
+                c.save(binding, self.state)
+        self.assertIsNone(c.latest(self.project, self.state))
+
+    def test_summary_does_not_hold_checkpoint_lock_or_lose_new_job(self):
+        c.approve_export(self.project, self.export(), "zai", self.state)
+        binding = self.bind()
+        c.save(binding, self.state)
+        saved = []
+        def save_during_summary(*args):
+            saved.append(c.save(binding, self.state, force=True))
+            return "failed"
+        with patch("recovery.summarize", side_effect=save_during_summary):
+            c.cycle(self.state)
+        self.assertEqual(len(saved), 1)
+        job = c.read(next((self.state / "pending").glob("*.json")))
+        self.assertEqual(job["checkpoint"], str(saved[0]))
+        self.assertNotIn("result", job)
+
+    def test_non_object_binding_is_isolated_from_healthy_sessions(self):
+        binding = self.bind()
+        for invalid in ([], None, {"project": None, "transcript": None, "session": None}):
+            with self.subTest(value=invalid):
+                c.write(self.state / "bindings" / "bad.json", invalid)
+                c.cycle(self.state)
+                self.assertTrue(c.read(binding)["checkpoint"])
+                self.assertTrue(c.read(self.state / "worker-status.json")["errors"])
+
+    def test_corrupt_previous_pointer_does_not_prevent_new_registration(self):
+        pointer = self.state / c.project_key(self.project) / "latest.json"
+        pointer.parent.mkdir(parents=True)
+        pointer.write_text("{", encoding="utf-8")
+        payload = {"hook_event_name": "SessionStart", "cwd": str(self.project),
+                   "session_id": "session-A", "transcript_path": str(self.transcript)}
+        with patch("sys.stderr", new_callable=io.StringIO):
+            c.hook(payload, "openai", self.state)
+        self.assertEqual(len(list((self.state / "bindings").glob("*.json"))), 1)
+
+    def test_export_edit_is_processed_without_transcript_change(self):
+        export = self.export()
+        c.approve_export(self.project, export, "zai", self.state)
+        c.save(self.bind(), self.state)
+        with patch("recovery.summarize", return_value="failed_or_timeout") as helper:
+            c.cycle(self.state)
+            c.cycle(self.state)
+            self.assertEqual(helper.call_count, 1)
+            data = c.read(export)
+            data["next_steps"] = "Updated approved input"
+            c.write(export, data)
+            c.cycle(self.state)
+            self.assertEqual(helper.call_count, 2)
+
+    def test_summary_result_publication_serializes_with_checkpoint_save(self):
+        c.approve_export(self.project, self.export(), "zai", self.state)
+        binding = self.bind()
+        c.save(binding, self.state)
+        pending = self.state / "pending" / (binding.stem + ".json")
+        original_write = c.write
+        blocked = []
+        def concurrent_publication(path, data):
+            if Path(path) == pending and data.get("result"):
+                try:
+                    with c.lock(self.state / "locks" / (binding.stem + ".lock")):
+                        pass
+                except OSError:
+                    blocked.append(True)
+                else:
+                    c.save(binding, self.state, force=True)
+                    blocked.append(False)
+            return original_write(path, data)
+        with patch("recovery.summarize", return_value="failed"), patch("continuity.write", side_effect=concurrent_publication):
+            c.cycle(self.state)
+        self.assertEqual(blocked, [True])
+        newest = c.save(binding, self.state, force=True)
+        self.assertEqual(c.read(pending)["checkpoint"], str(newest))
+        self.assertNotIn("result", c.read(pending))
+
+    def test_failed_new_summary_exposes_last_successful_draft(self):
+        export = self.export()
+        c.approve_export(self.project, export, "zai", self.state)
+        binding = self.bind()
+        first = c.save(binding, self.state)
+        def successful_summary(folder, helper, reviewed_input):
+            c.recovery.atomic_write(Path(folder) / "SESSION.ai-draft.md", "LAST_GOOD")
+            return "draft_created"
+        with patch("recovery.summarize", side_effect=successful_summary):
+            c.cycle(self.state)
+        last_good = c.last_good_summary(self.project, self.state)
+        data = c.read(export)
+        data["next_steps"] = "New export that fails"
+        c.write(export, data)
+        c.save(binding, self.state, force=True)
+        with patch("recovery.summarize", return_value="failed"):
+            c.cycle(self.state)
+        payload = {"hook_event_name": "SessionStart", "cwd": str(self.project),
+                   "session_id": "session-A", "transcript_path": str(self.transcript)}
+        with patch("sys.stdout", new_callable=io.StringIO) as output:
+            c.hook(payload, "openai", self.state)
+        self.assertIn(str(last_good), output.getvalue())
+        self.assertEqual(last_good.read_text(), "LAST_GOOD")
+
+    def test_transcript_provider_overrides_hardcoded_openai_hook(self):
+        self.transcript.write_text(json.dumps({"type": "session_meta", "payload": {
+            "cwd": str(self.project), "id": "session-A", "model_provider": "zai"}}) + "\n", encoding="utf-8")
+        binding = self.bind("openai")
+        self.assertNotEqual(c.read(binding)["provider"], "openai")
+        c.approve_export(self.project, self.export(), "zai", self.state)
+        c.save(binding, self.state)
+        with patch("recovery.summarize", side_effect=AssertionError("Same provider must not receive export")):
+            c.cycle(self.state)
+
+    def test_incomplete_transcript_snapshot_retries_without_new_log_writes(self):
+        binding = self.bind()
+        with patch("recovery.transcript_snapshot", return_value=(None, ["Verified transcript stream could not be fully read; tail unavailable."])):
+            incomplete = c.save(binding, self.state)
+        self.assertFalse((incomplete / "transcript-tail.jsonl").exists())
+        recovered = c.save(binding, self.state)
+        self.assertIsNotNone(recovered)
+        self.assertTrue((recovered / "transcript-tail.jsonl").is_file())
+
+    def test_stop_hook_waits_for_short_worker_lock_contention(self):
+        binding = self.bind()
+        first = c.save(binding, self.state)
+        with self.transcript.open("a", encoding="utf-8") as stream:
+            stream.write('{"type":"event_msg","payload":{"type":"synthetic"}}\n')
+        marker = self.base / "lock-ready"
+        command = ("import continuity,time,pathlib,sys; "
+                   "context=continuity.lock(pathlib.Path(sys.argv[1])); context.__enter__(); "
+                   "pathlib.Path(sys.argv[2]).write_text('ready'); time.sleep(0.5); context.__exit__(None,None,None)")
+        process = subprocess.Popen([sys.executable, "-c", command,
+                                   str(self.state / "locks" / (binding.stem + ".lock")), str(marker)],
+                                   cwd=Path(c.__file__).parent, **c.recovery.hidden_process())
+        try:
+            deadline = time.monotonic() + 5
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(.01)
+            self.assertTrue(marker.exists())
+            c.hook({"hook_event_name": "Stop", "cwd": str(self.project), "session_id": "session-A",
+                    "transcript_path": str(self.transcript)}, "openai", self.state)
+            self.assertNotEqual(c.latest(self.project, self.state), first)
+        finally:
+            process.wait(timeout=5)
+
+    def test_last_good_summary_recovers_legacy_success_metadata(self):
+        folder = c.save(self.bind(), self.state)
+        c.recovery.atomic_write(folder / "SESSION.ai-draft.md", "LEGACY_GOOD")
+        details = c.read(folder / "metadata.json")
+        details["model_status"] = "draft_created"
+        c.write(folder / "metadata.json", details)
+        recovered = c.last_good_summary(self.project, self.state)
+        self.assertEqual(recovered.read_text(), "LEGACY_GOOD")
+        self.assertNotEqual(recovered, folder / "SESSION.ai-draft.md")
+        self.assertIsNone(c.read(folder.parent / "last-good-summary.json")["input_digest"])
+        self.assertTrue((folder.parent / "last-good-summary.json").exists())
+
+    def test_corrupt_export_policy_does_not_prevent_local_registration(self):
+        policy = self.state / "policies" / (c.project_key(self.project) + ".json")
+        c.write(policy, None)
+        payload = {"hook_event_name": "SessionStart", "cwd": str(self.project),
+                   "session_id": "session-A", "transcript_path": str(self.transcript)}
+        with patch("sys.stderr", new_callable=io.StringIO):
+            c.hook(payload, "openai", self.state)
+        self.assertEqual(len(list((self.state / "bindings").glob("*.json"))), 1)
+
+    def successful_export_summary(self, folder, helper, reviewed_input):
+        c.recovery.atomic_write(Path(folder) / "SESSION.ai-draft.md", "DRAFT:" + c.read(reviewed_input)["goal"])
+        metadata = c.read(Path(folder) / "metadata.json")
+        metadata["model_status"] = "draft_created"
+        c.write(Path(folder) / "metadata.json", metadata)
+        return "draft_created"
+
+    def test_export_a_b_a_reuses_original_content_on_same_checkpoint(self):
+        export = self.export()
+        c.approve_export(self.project, export, "zai", self.state)
+        folder = c.save(self.bind(), self.state)
+        with patch("recovery.summarize", side_effect=self.successful_export_summary) as helper:
+            for goal in ("A", "B", "A"):
+                data = c.read(export)
+                data["goal"] = goal
+                c.write(export, data)
+                c.cycle(self.state)
+                self.assertEqual((folder / "SESSION.ai-draft.md").read_text(), "DRAFT:" + goal)
+                self.assertEqual(c.read(folder / "handoff-input.json")["goal"], goal)
+                last = c.read(folder.parent / "last-good-summary.json")
+                self.assertEqual(last["input_digest"], c.key(c.clean_export(export)))
+                self.assertEqual(Path(last["draft"]).read_text(), "DRAFT:" + goal)
+            self.assertEqual(helper.call_count, 2)
+
+    def test_failed_export_b_keeps_immutable_last_good_a(self):
+        export = self.export()
+        c.approve_export(self.project, export, "zai", self.state)
+        folder = c.save(self.bind(), self.state)
+        with patch("recovery.summarize", side_effect=self.successful_export_summary):
+            c.cycle(self.state)
+        last = c.last_good_summary(self.project, self.state)
+        expected = last.read_text()
+        data = c.read(export)
+        data["goal"] = "B"
+        c.write(export, data)
+        with patch("recovery.summarize", return_value="failed"):
+            c.cycle(self.state)
+        c.recovery.atomic_write(folder / "SESSION.ai-draft.md", "MUTATED_DISPLAY")
+        self.assertEqual(last.read_text(), expected)
+        self.assertEqual(c.last_good_summary(self.project, self.state), last)
+
+    def test_display_mutation_cannot_corrupt_success_cache(self):
+        export = self.export()
+        c.approve_export(self.project, export, "zai", self.state)
+        folder = c.save(self.bind(), self.state)
+        with patch("recovery.summarize", side_effect=self.successful_export_summary) as helper:
+            c.cycle(self.state)
+            expected = (folder / "SESSION.ai-draft.md").read_text()
+            c.recovery.atomic_write(folder / "SESSION.ai-draft.md", "WRONG_DISPLAY")
+            c.cycle(self.state)
+        self.assertEqual((folder / "SESSION.ai-draft.md").read_text(), expected)
+        self.assertEqual(helper.call_count, 1)
+
+    def test_legacy_mutable_success_is_not_reused_as_verified_export(self):
+        export = self.export()
+        c.approve_export(self.project, export, "zai", self.state)
+        folder = c.save(self.bind(), self.state)
+        digest = c.key(c.clean_export(export))
+        marker = self.state / "summary-results" / (c.key(str(self.project) + digest) + ".json")
+        c.write(marker, {"status": "draft_created", "checkpoint": str(folder)})
+        c.recovery.atomic_write(folder / "SESSION.ai-draft.md", "UNVERIFIABLE_LEGACY")
+        pending = next((self.state / "pending").glob("*.json"))
+        with patch("recovery.summarize", side_effect=AssertionError("Do not resubmit old input")):
+            self.assertEqual(c.process_summary(pending, self.state), "legacy_success_unverifiable")
+
+    def test_policy_internal_field_damage_never_blocks_registration(self):
+        export = self.export()
+        for case_index, malformed in enumerate(("missing", None, 123, [], "")):
+            with self.subTest(file=malformed):
+                c.approve_export(self.project, export, "zai", self.state)
+                policy_path = self.state / "policies" / (c.project_key(self.project) + ".json")
+                policy = c.read(policy_path)
+                if malformed == "missing":
+                    policy.pop("file")
+                else:
+                    policy["file"] = malformed
+                c.write(policy_path, policy)
+                session = "policy-case-" + str(case_index)
+                transcript = self.base / (session + ".jsonl")
+                transcript.write_text(json.dumps({"type": "session_meta", "payload": {
+                    "cwd": str(self.project), "id": session}}) + "\n", encoding="utf-8")
+                payload = {"hook_event_name": "SessionStart", "cwd": str(self.project),
+                           "session_id": session, "transcript_path": str(transcript)}
+                with patch("sys.stderr", new_callable=io.StringIO), patch("sys.stdout", new_callable=io.StringIO):
+                    c.hook(payload, "openai", self.state)
+                self.assertEqual(len(list((self.state / "bindings").glob("*.json"))), case_index + 1)
+                with patch("recovery.summarize", side_effect=AssertionError("Invalid policy cannot export")):
+                    c.cycle(self.state)
+
+    def test_missing_pending_write_recovers_with_unchanged_transcript(self):
+        export = self.export()
+        c.approve_export(self.project, export, "zai", self.state)
+        binding = self.bind()
+        pending = self.state / "pending" / (binding.stem + ".json")
+        original_write = c.write
+        def fail_pending(path, data):
+            if Path(path) == pending:
+                raise OSError("Transient queue write failure")
+            return original_write(path, data)
+        with patch("continuity.write", side_effect=fail_pending):
+            c.cycle(self.state)
+        folder = Path(c.read(binding)["checkpoint"])
+        self.assertTrue((folder / "SESSION.md").is_file())
+        self.assertFalse(pending.exists())
+        data = c.read(export)
+        data["goal"] = "UPDATED_AFTER_QUEUE_FAILURE"
+        c.write(export, data)
+        with patch("recovery.summarize", side_effect=self.successful_export_summary) as helper:
+            c.cycle(self.state)
+            c.cycle(self.state)
+            self.assertEqual(helper.call_count, 1)
+        self.assertEqual(c.read(pending)["checkpoint"], str(folder))
+        self.assertEqual((folder / "SESSION.ai-draft.md").read_text(), "DRAFT:UPDATED_AFTER_QUEUE_FAILURE")
+        self.assertEqual(c.read(self.state / "worker-status.json")["errors"], [])
+
+    def test_stale_pending_is_repaired_after_new_checkpoint_queue_failure(self):
+        binding = self.bind()
+        first = c.save(binding, self.state)
+        pending = self.state / "pending" / (binding.stem + ".json")
+        with self.transcript.open("a") as stream:
+            stream.write('{"type":"new_data"}\n')
+        original_write = c.write
+        def fail_pending(path, data):
+            if Path(path) == pending:
+                raise OSError("Transient queue update failure")
+            return original_write(path, data)
+        with patch("continuity.write", side_effect=fail_pending), self.assertRaises(OSError):
+            c.save(binding, self.state)
+        newest = Path(c.read(binding)["checkpoint"])
+        self.assertNotEqual(newest, first)
+        c.cycle(self.state)
+        self.assertEqual(c.read(pending)["checkpoint"], str(newest))
+
+    def test_queue_repair_preserves_existing_matching_result(self):
+        binding = self.bind()
+        c.save(binding, self.state)
+        pending = self.state / "pending" / (binding.stem + ".json")
+        data = c.read(pending)
+        data["result"] = "already_attempted"
+        c.write(pending, data)
+        self.assertIsNone(c.save(binding, self.state))
+        self.assertEqual(c.read(pending), data)
+
+    def test_slow_summary_delays_worker_save_until_next_cycle(self):
+        c.approve_export(self.project, self.export(), "zai", self.state)
+        binding = self.bind()
+        first = c.save(binding, self.state)
+        entered = threading.Event()
+        release = threading.Event()
+        failures = []
+        def slow_summary(*arguments):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("test synchronization")
+            return "failed"
+        def run_cycle():
+            try:
+                c.cycle(self.state)
+            except Exception as error:
+                failures.append(error)
+        with patch("recovery.summarize", side_effect=slow_summary):
+            worker = threading.Thread(target=run_cycle)
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(5))
+                with self.transcript.open("a") as stream:
+                    stream.write('{"marker":"AFTER_SUMMARY_STARTED"}\n')
+                self.assertNotIn("AFTER_SUMMARY_STARTED", (first / "transcript-tail.jsonl").read_text())
+            finally:
+                release.set()
+                worker.join(timeout=5)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(failures, [])
+        self.assertEqual(c.latest(self.project, self.state), first)
+        c.cycle(self.state)
+        self.assertIn("AFTER_SUMMARY_STARTED", (c.latest(self.project, self.state) / "transcript-tail.jsonl").read_text())
+
+    def test_corrupt_immutable_artifact_is_rejected_without_resubmission(self):
+        export = self.export()
+        c.approve_export(self.project, export, "zai", self.state)
+        c.save(self.bind(), self.state)
+        with patch("recovery.summarize", side_effect=self.successful_export_summary):
+            c.cycle(self.state)
+        artifact = c.last_good_summary(self.project, self.state)
+        c.recovery.atomic_write(artifact, "CORRUPTED_ARTIFACT")
+        pending = next((self.state / "pending").glob("*.json"))
+        with patch("recovery.summarize", side_effect=AssertionError("Do not repeat a submitted input")):
+            with self.assertRaises(ValueError):
+                c.process_summary(pending, self.state)
+
+    def test_corrupt_pending_is_preserved_and_repaired(self):
+        export = self.export()
+        c.approve_export(self.project, export, "zai", self.state)
+        binding = self.bind()
+        folder = c.save(binding, self.state)
+        pending = self.state / "pending" / (binding.stem + ".json")
+        with patch("recovery.summarize", side_effect=self.successful_export_summary) as helper:
+            for case_index, content in enumerate((b"null", b"{", b"[]", b"\xff")):
+                with self.subTest(content=content):
+                    data = c.read(export)
+                    data["goal"] = "CORRUPT_CASE_" + str(case_index)
+                    c.write(export, data)
+                    pending.write_bytes(content)
+                    c.cycle(self.state)
+                    self.assertEqual(c.read(pending)["binding"], str(binding))
+                    self.assertEqual(c.read(pending)["checkpoint"], str(folder))
+                    self.assertEqual(c.read(binding)["checkpoint"], str(folder))
+                    backups = list((self.state / "queue-corruption").glob("*.bin"))
+                    self.assertEqual(len(backups), case_index + 1)
+                    self.assertIn(content, [backup.read_bytes() for backup in backups])
+                    self.assertEqual((folder / "SESSION.ai-draft.md").read_text(), "DRAFT:" + data["goal"])
+                    c.cycle(self.state)
+                    self.assertEqual(helper.call_count, case_index + 1)
+                    self.assertEqual(c.read(self.state / "worker-status.json")["errors"], [])
+
+    def test_corrupt_queue_repair_never_resubmits_failed_or_attempting_input(self):
+        export = self.export()
+        c.approve_export(self.project, export, "zai", self.state)
+        binding = self.bind()
+        folder = c.save(binding, self.state)
+        pending = self.state / "pending" / (binding.stem + ".json")
+        for status in ("failed", "attempting"):
+            with self.subTest(status=status):
+                data = c.read(export)
+                data["goal"] = status
+                c.write(export, data)
+                digest = c.key(c.clean_export(export))
+                marker = self.state / "summary-results" / (c.key(str(self.project) + digest) + ".json")
+                c.write(marker, {"status": status, "checkpoint": str(folder)})
+                pending.write_bytes(b"{")
+                with patch("recovery.summarize", side_effect=AssertionError("No duplicate submission")):
+                    c.cycle(self.state)
+                    c.cycle(self.state)
+                self.assertEqual(c.read(pending)["result"], "already_attempted")
+                self.assertEqual(c.read(marker)["status"], status)
+                self.assertEqual(c.read(self.state / "worker-status.json")["errors"], [])
+
+    def test_unreadable_pending_is_not_overwritten(self):
+        binding = self.bind()
+        c.save(binding, self.state)
+        pending = self.state / "pending" / (binding.stem + ".json")
+        original = pending.read_bytes()
+        original_read = c.read
+        def denied_read(path):
+            if Path(path) == pending:
+                raise PermissionError("Cannot inspect existing queue")
+            return original_read(path)
+        with patch("continuity.read", side_effect=denied_read), self.assertRaises(PermissionError):
+            c.save(binding, self.state)
+        self.assertEqual(pending.read_bytes(), original)
+        self.assertFalse((self.state / "queue-corruption").exists())
+
+    def test_failed_queue_backup_leaves_original_and_recovers_later(self):
+        export = self.export()
+        c.approve_export(self.project, export, "zai", self.state)
+        binding = self.bind()
+        c.save(binding, self.state)
+        pending = self.state / "pending" / (binding.stem + ".json")
+        pending.write_bytes(b"null")
+        original_replace = c.os.replace
+        def failed_backup(source, destination):
+            if Path(destination).parent == self.state / "queue-corruption":
+                raise OSError("Backup publication unavailable")
+            return original_replace(source, destination)
+        with patch("continuity.os.replace", side_effect=failed_backup), \
+                patch("recovery.summarize", side_effect=AssertionError("Do not process corrupt queue")):
+            c.cycle(self.state)
+        self.assertEqual(pending.read_bytes(), b"null")
+        self.assertTrue(c.read(self.state / "worker-status.json")["errors"])
+        with patch("recovery.summarize", side_effect=self.successful_export_summary) as helper:
+            c.cycle(self.state)
+            c.cycle(self.state)
+            self.assertEqual(helper.call_count, 1)
+        self.assertEqual(c.read(self.state / "worker-status.json")["errors"], [])
+
+    def test_fresh_process_repairs_corrupt_pending_without_log_change(self):
+        binding = self.bind()
+        folder = c.save(binding, self.state)
+        pending = self.state / "pending" / (binding.stem + ".json")
+        pending.write_bytes(b"{")
+        result = subprocess.run([sys.executable, c.__file__, "watch", "--state", str(self.state), "--once"],
+                                capture_output=True, timeout=20, **c.recovery.hidden_process())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(c.read(pending), {"binding": str(binding), "checkpoint": str(folder)})
+        self.assertEqual(c.read(binding)["checkpoint"], str(folder))
+        backups = list((self.state / "queue-corruption").glob("*.bin"))
+        self.assertEqual([backup.read_bytes() for backup in backups], [b"{"])
+        self.assertEqual(c.read(self.state / "worker-status.json")["errors"], [])
+
+    def test_malformed_queue_objects_are_backed_up_before_repair(self):
+        binding = self.bind()
+        folder = c.save(binding, self.state)
+        pending = self.state / "pending" / (binding.stem + ".json")
+        valid = {"binding": str(binding), "checkpoint": str(folder)}
+        cases = [{}, {"binding": None, "checkpoint": 123},
+                 dict(valid, binding="relative.json"), dict(valid, checkpoint=""),
+                 dict(valid, result={}), dict(valid, binding=str(self.base / "foreign-binding.json")),
+                 dict(valid, checkpoint=str(self.base / "foreign-checkpoint"))]
+        for malformed in cases:
+            with self.subTest(queue=malformed):
+                content = json.dumps(malformed, indent=2).encode("utf-8")
+                pending.write_bytes(content)
+                c.cycle(self.state)
+                self.assertEqual(c.read(pending), valid)
+                self.assertEqual(c.read(binding)["checkpoint"], str(folder))
+                backups = list((self.state / "queue-corruption").glob("*.bin"))
+                self.assertIn(content, [backup.read_bytes() for backup in backups])
+                self.assertEqual(c.read(self.state / "worker-status.json")["errors"], [])
+
+    def test_normal_stale_queue_update_does_not_create_corruption_backup(self):
+        binding = self.bind()
+        first = c.save(binding, self.state)
+        pending = self.state / "pending" / (binding.stem + ".json")
+        previous = c.read(pending)
+        previous["result"] = "already_attempted"
+        c.write(pending, previous)
+        with self.transcript.open("a") as stream:
+            stream.write('{"type":"normal_new_data"}\n')
+        second = c.save(binding, self.state)
+        self.assertNotEqual(first, second)
+        self.assertEqual(c.read(pending)["checkpoint"], str(second))
+        self.assertFalse((self.state / "queue-corruption").exists())
+
+    def test_malformed_object_backup_failure_keeps_original_until_recovery(self):
+        binding = self.bind()
+        folder = c.save(binding, self.state)
+        pending = self.state / "pending" / (binding.stem + ".json")
+        original = b'{"binding":null,"checkpoint":123}'
+        pending.write_bytes(original)
+        original_replace = c.os.replace
+        def failed_backup(source, destination):
+            if Path(destination).parent == self.state / "queue-corruption":
+                raise OSError("Backup publication unavailable")
+            return original_replace(source, destination)
+        with patch("continuity.os.replace", side_effect=failed_backup):
+            c.cycle(self.state)
+        self.assertEqual(pending.read_bytes(), original)
+        self.assertTrue(c.read(self.state / "worker-status.json")["errors"])
+        c.cycle(self.state)
+        self.assertEqual(c.read(pending), {"binding": str(binding), "checkpoint": str(folder)})
+        self.assertEqual(c.read(self.state / "worker-status.json")["errors"], [])
+
+    def test_malformed_object_repair_preserves_submission_history(self):
+        export = self.export()
+        c.approve_export(self.project, export, "zai", self.state)
+        binding = self.bind()
+        folder = c.save(binding, self.state)
+        pending = self.state / "pending" / (binding.stem + ".json")
+        for status in ("failed", "attempting", "draft_created"):
+            with self.subTest(status=status):
+                data = c.read(export)
+                data["goal"] = status
+                c.write(export, data)
+                if status == "draft_created":
+                    with patch("recovery.summarize", side_effect=self.successful_export_summary):
+                        c.cycle(self.state)
+                digest = c.key(c.clean_export(export))
+                marker = self.state / "summary-results" / (c.key(str(self.project) + digest) + ".json")
+                if status != "draft_created":
+                    c.write(marker, {"status": status, "checkpoint": str(folder)})
+                marker_before = marker.read_bytes()
+                pending.write_bytes(b"{}")
+                with patch("recovery.summarize", side_effect=AssertionError("No duplicate submission")):
+                    c.cycle(self.state)
+                    c.cycle(self.state)
+                self.assertEqual(marker.read_bytes(), marker_before)
+                expected = "draft_reused_same_export" if status == "draft_created" else "already_attempted"
+                self.assertEqual(c.read(pending)["result"], expected)
+                self.assertIn(b"{}", [backup.read_bytes() for backup in (self.state / "queue-corruption").glob("*.bin")])
+
+    def test_fresh_process_repairs_malformed_queue_object_and_preserves_bytes(self):
+        binding = self.bind()
+        folder = c.save(binding, self.state)
+        pending = self.state / "pending" / (binding.stem + ".json")
+        pending.write_bytes(b"{}")
+        result = subprocess.run([sys.executable, c.__file__, "watch", "--state", str(self.state), "--once"],
+                                capture_output=True, timeout=20, **c.recovery.hidden_process())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(c.read(pending), {"binding": str(binding), "checkpoint": str(folder)})
+        self.assertEqual([backup.read_bytes() for backup in (self.state / "queue-corruption").glob("*.bin")], [b"{}"])
+
+    def test_backup_failure_defers_summary_even_with_valid_queue_pointers(self):
+        export = self.export()
+        c.approve_export(self.project, export, "zai", self.state)
+        binding = self.bind()
+        folder = c.save(binding, self.state)
+        pending = self.state / "pending" / (binding.stem + ".json")
+        original = json.dumps({"binding": str(binding), "checkpoint": str(folder), "result": {}}).encode()
+        pending.write_bytes(original)
+        original_replace = c.os.replace
+        def failed_backup(source, destination):
+            if Path(destination).parent == self.state / "queue-corruption":
+                raise OSError("Backup publication unavailable")
+            return original_replace(source, destination)
+        with patch("continuity.os.replace", side_effect=failed_backup), \
+                patch("recovery.summarize", side_effect=AssertionError("Do not bypass failed backup")):
+            c.cycle(self.state)
+        self.assertEqual(pending.read_bytes(), original)
+        self.assertTrue(c.read(self.state / "worker-status.json")["errors"])
+        with patch("recovery.summarize", side_effect=self.successful_export_summary) as helper:
+            c.cycle(self.state)
+            c.cycle(self.state)
+            self.assertEqual(helper.call_count, 1)
+        self.assertEqual(c.read(self.state / "worker-status.json")["errors"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

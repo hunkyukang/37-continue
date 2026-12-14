@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+SESSION*.md
+HANDOFF*.md
+*.log
+state/
+backups/
