@@ -4,7 +4,6 @@ import json
 from pathlib import Path
 import os
 import shlex
-import shutil
 import subprocess
 import sys
 import uuid
@@ -24,7 +23,7 @@ def install(path, events, provider, backup_root):
     original = path.read_bytes() if path.exists() else None
     data = json.loads(original.decode("utf-8-sig")) if original is not None else {}
     hooks = data.setdefault("hooks", {})
-    arguments = [sys.executable, str(Path(__file__).with_name("continuity.py")),
+    arguments = [os.path.abspath(sys.executable), str(Path(__file__).resolve().with_name("continuity.py")),
                  "hook", "--provider", provider]
     if os.name == "nt":
         # The fallback may run under cmd.exe or Bash. Refuse ambiguous
@@ -42,8 +41,7 @@ def install(path, events, provider, backup_root):
                     if handler.get("type") == "command"
                     and handler.get("command") in (command, legacy, portable)]
         for handler in matching:
-            if handler["command"] == legacy:
-                handler["command"] = command
+            handler["command"] = command
         if not matching:
             handler = {"type": "command", "command": command, "timeout": 60}
             groups.append({"hooks": [handler]})
@@ -57,7 +55,9 @@ def install(path, events, provider, backup_root):
     backup_root = Path(backup_root)
     backup_root.mkdir(parents=True, exist_ok=True)
     if original is not None:
-        shutil.copy2(path, backup_root / (path.parent.name + "-" + path.name))
+        backup = backup_root / (path.parent.name + "-" + path.name)
+        # Preserve the BOM and line endings without inheriting source permissions.
+        recovery.atomic_write(backup, original.decode("utf-8"))
     if path.exists() and path.read_bytes() != original:
         raise RuntimeError("Configuration changed concurrently; refusing overwrite")
     path.parent.mkdir(parents=True, exist_ok=True)

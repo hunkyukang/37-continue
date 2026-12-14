@@ -33,8 +33,13 @@ def write(path, value):
 
 @contextmanager
 def lock(path, timeout=0):
+    path = recovery.unlinked(Path(path).absolute())
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+b") as stream:
+
+    def open_lock(name, flags):
+        return os.open(name, flags | getattr(os, "O_NOFOLLOW", 0), 0o600)
+
+    with open(path, "a+b", opener=open_lock) as stream:
         if os.fstat(stream.fileno()).st_size == 0:
             stream.write(b"0")
             stream.flush()
@@ -89,6 +94,13 @@ def session_provider(declared, info):
     return actual if actual in ("openai", "zai") else "unknown"
 
 
+def checked_binding(path, state):
+    path = Path(path)
+    if path.parent != state / "bindings" or path.suffix != ".json":
+        raise ValueError("Binding outside state bindings directory")
+    return recovery.unlinked(path)
+
+
 def register(project, transcript, session, provider, state=None, lock_timeout=0):
     project, transcript, info = validate(project, transcript, session)
     state = recovery.state_path(state, project)
@@ -96,12 +108,13 @@ def register(project, transcript, session, provider, state=None, lock_timeout=0)
                "session": session, "provider": session_provider(provider, info)}
     path = state / "bindings" / (key(str(project) + "\n" + session) + ".json")
     with lock(state / "locks" / (path.stem + ".lock"), timeout=lock_timeout):
+        checked_binding(path, state)
         old = read(path) if path.exists() else {}
         if old.get("transcript") == str(transcript):
             for field in ("saved_signature", "checkpoint"):
                 if field in old:
                     binding[field] = old[field]
-        write(path, binding)
+        write(checked_binding(path, state), binding)
     return path
 
 
@@ -255,7 +268,7 @@ def save(binding_path, state=None, force=False, lock_timeout=0):
     state = root(state)
     binding_path = Path(binding_path)
     with lock(state / "locks" / (binding_path.stem + ".lock"), timeout=lock_timeout):
-        item = read(binding_path)
+        item = read(checked_binding(binding_path, state))
         project, transcript, info = validate(item["project"], item["transcript"], item["session"])
         recovery.state_path(state, project)
         provider = session_provider(item["provider"], info)
@@ -264,7 +277,7 @@ def save(binding_path, state=None, force=False, lock_timeout=0):
         if not force and item.get("saved_signature") == signature:
             if item["provider"] != provider:
                 item["provider"] = provider
-                write(binding_path, item)
+                write(checked_binding(binding_path, state), item)
             queue_checkpoint(binding_path, item, state)
             return None
         item["provider"] = provider
@@ -281,14 +294,14 @@ def save(binding_path, state=None, force=False, lock_timeout=0):
                 item["saved_signature"] = signature
             else:
                 item.pop("saved_signature", None)
-            write(binding_path, item)
+            write(checked_binding(binding_path, state), item)
             # Queue AI work only after the durable local checkpoint.
             queue_checkpoint(binding_path, item, state)
             return folder
 
 
-def approve_export(project, export_file, provider, state=None, *, allow_future_edits=True):
-    """Keep the Python API's editable exports. The CLI opts into pinning by default."""
+def approve_export(project, export_file, provider, state=None, *, allow_future_edits=False):
+    """Pin reviewed content unless the caller explicitly approves future edits."""
     project = Path(project).resolve(strict=True)
     export_file = Path(export_file).absolute()
     text, identity = export_snapshot(export_file)
@@ -362,7 +375,7 @@ def read_policy(project, state):
 def process_summary(job, state=None):
     state = root(state)
     task = read(job)
-    item = read(task["binding"]) if "binding" in task else task
+    item = read(checked_binding(task["binding"], state)) if "binding" in task else task
     expected = state / project_key(item["project"])
     folder = checked_checkpoint(task["checkpoint"], expected)
     policy = read_policy(item["project"], state)
@@ -458,7 +471,12 @@ def cycle(state=None):
     state = root(state)
     errors = []
     failed_bindings = set()
-    for binding in (state / "bindings").glob("*.json"):
+    try:
+        bindings = recovery.unlinked(state / "bindings").glob("*.json")
+    except (OSError, ValueError) as exc:
+        errors.append({"binding": "bindings", "error": type(exc).__name__})
+        bindings = ()
+    for binding in bindings:
         try:
             save(binding, state)
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:

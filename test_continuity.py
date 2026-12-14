@@ -75,9 +75,19 @@ class ContinuityTests(unittest.TestCase):
             self.assertEqual(c.process_summary(job, self.state), "export_reapproval_required")
             helper.assert_not_called()
 
-    def test_editable_export_warns_and_audits_only_curated_edits(self):
+    def test_python_approval_pins_content_by_default(self):
         export = self.export()
         c.approve_export(self.project, export, "zai", self.state)
+        c.save(self.bind(), self.state)
+        job = next((self.state / "pending").glob("*.json"))
+        c.write(export, dict(c.read(export), goal="unreviewed"))
+        with patch("recovery.summarize") as helper:
+            self.assertEqual(c.process_summary(job, self.state), "export_reapproval_required")
+            helper.assert_not_called()
+
+    def test_editable_export_warns_and_audits_only_curated_edits(self):
+        export = self.export()
+        c.approve_export(self.project, export, "zai", self.state, allow_future_edits=True)
         c.save(self.bind(), self.state)
         job = next((self.state / "pending").glob("*.json"))
         data = dict(c.read(export), goal="updated")
@@ -120,7 +130,7 @@ class ContinuityTests(unittest.TestCase):
         export = directory / "approved.json"
         other = self.export()
         c.write(export, c.read(other))
-        c.approve_export(self.project, export, "zai", self.state)
+        c.approve_export(self.project, export, "zai", self.state, allow_future_edits=True)
         c.save(self.bind(), self.state)
         job = next((self.state / "pending").glob("*.json"))
         export.unlink()
@@ -129,7 +139,7 @@ class ContinuityTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 c.process_summary(job, self.state)
             with self.assertRaises(ValueError):
-                c.approve_export(self.project, export, "zai", self.state)
+                c.approve_export(self.project, export, "zai", self.state, allow_future_edits=True)
             directory.rename(self.base / "old")
             c.write(export, c.read(other))
             with self.assertRaises(ValueError):
@@ -159,6 +169,61 @@ class ContinuityTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             c.process_summary(next((self.state / "pending").glob("*.json")), self.state)
 
+    def test_linked_state_directories_cannot_redirect_registration(self):
+        self.state.mkdir()
+        outside = self.base / "outside"
+        outside.mkdir()
+        for name in ("locks", "bindings"):
+            with self.subTest(name=name):
+                directory = self.state / name
+                self.link(directory, outside)
+                with self.assertRaises(ValueError):
+                    self.bind()
+                self.assertEqual(list(outside.iterdir()), [])
+                directory.unlink()
+
+    def test_binding_links_and_foreign_job_paths_are_rejected(self):
+        binding = self.bind()
+        c.save(binding, self.state)
+        job = next((self.state / "pending").glob("*.json"))
+        outside = binding.rename(self.base / "foreign.json")
+        self.link(binding, outside)
+        with self.assertRaises(ValueError):
+            self.bind()
+        with self.assertRaises(ValueError):
+            c.save(binding, self.state)
+        with self.assertRaises(ValueError):
+            c.process_summary(job, self.state)
+        c.write(job, dict(c.read(job), binding=str(outside)))
+        with self.assertRaises(ValueError):
+            c.process_summary(job, self.state)
+        self.assertTrue(binding.is_symlink())
+
+    def test_binding_directory_is_rechecked_after_checkpoint(self):
+        binding = self.bind()
+        outside = self.base / "outside"
+        outside.mkdir()
+
+        def redirect(*args):
+            binding.parent.rename(self.base / "original")
+            self.link(binding.parent, outside)
+
+        with patch("continuity.publish_pointer", side_effect=redirect):
+            with self.assertRaises(ValueError):
+                c.save(binding, self.state)
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_lock_link_cannot_initialize_an_external_file(self):
+        outside = self.base / "empty"
+        outside.touch()
+        path = self.state / "locks" / "worker.lock"
+        path.parent.mkdir(parents=True)
+        self.link(path, outside)
+        with self.assertRaises(ValueError):
+            with c.lock(path):
+                self.fail("Linked lock acquired")
+        self.assertEqual(outside.read_bytes(), b"")
+
     def test_binding_rejects_wrong_session_and_project(self):
         with self.assertRaises(ValueError):
             c.register(self.project, self.transcript, "session-B", "openai", self.state)
@@ -179,6 +244,19 @@ class ContinuityTests(unittest.TestCase):
         self.assertFalse(install_hooks.install(path, ("SessionStart", "Stop"), "unknown", backups))
         self.assertEqual(c.read(backups / "claude-settings.json"), previous)
 
+    @unittest.skipUnless(c.os.name == "posix", "POSIX permissions")
+    def test_hook_backup_is_private_and_byte_exact(self):
+        path = self.base / "claude" / "settings.json"
+        path.parent.mkdir()
+        original = b'\xef\xbb\xbf{\r\n  "model": "keep"\r\n}\r\n'
+        path.write_bytes(original)
+        path.chmod(0o644)
+        backups = self.base / "backups"
+        install_hooks.install(path, ("Stop",), "unknown", backups)
+        backup = backups / "claude-settings.json"
+        self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(backup.read_bytes(), original)
+
     def test_explicit_summary_queues_only_project_without_guessing_transcript(self):
         with patch.object(sys, "argv", ["continuity.py", "summarize", "--project", str(self.project),
                                        "--state", str(self.state), "--provider", "openai"]), \
@@ -198,7 +276,8 @@ class ContinuityTests(unittest.TestCase):
         self.assertTrue(install_hooks.install(path, ("Stop",), "openai", backups))
         after = c.read(path)["hooks"]["Stop"][0]["hooks"]
         self.assertEqual(len(after), 1)
-        self.assertEqual(after[0]["command"], existing["command"])
+        self.assertNotEqual(after[0]["command"], existing["command"])
+        self.assertIn(str(Path(c.__file__).resolve()), after[0]["command"])
         self.assertTrue(after[0]["commandWindows"].startswith("& '"))
         self.assertFalse(install_hooks.install(path, ("Stop",), "openai", backups))
 
@@ -397,7 +476,7 @@ class ContinuityTests(unittest.TestCase):
 
     def test_export_edit_is_processed_without_transcript_change(self):
         export = self.export()
-        c.approve_export(self.project, export, "zai", self.state)
+        c.approve_export(self.project, export, "zai", self.state, allow_future_edits=True)
         c.save(self.bind(), self.state)
         with patch("recovery.summarize", return_value="failed_or_timeout") as helper:
             c.cycle(self.state)
@@ -436,7 +515,7 @@ class ContinuityTests(unittest.TestCase):
 
     def test_failed_new_summary_exposes_last_successful_draft(self):
         export = self.export()
-        c.approve_export(self.project, export, "zai", self.state)
+        c.approve_export(self.project, export, "zai", self.state, allow_future_edits=True)
         binding = self.bind()
         first = c.save(binding, self.state)
         def successful_summary(folder, helper, reviewed_input):
@@ -530,7 +609,7 @@ class ContinuityTests(unittest.TestCase):
 
     def test_export_a_b_a_reuses_original_content_on_same_checkpoint(self):
         export = self.export()
-        c.approve_export(self.project, export, "zai", self.state)
+        c.approve_export(self.project, export, "zai", self.state, allow_future_edits=True)
         folder = c.save(self.bind(), self.state)
         with patch("recovery.summarize", side_effect=self.successful_export_summary) as helper:
             for goal in ("A", "B", "A"):
@@ -547,7 +626,7 @@ class ContinuityTests(unittest.TestCase):
 
     def test_failed_export_b_keeps_immutable_last_good_a(self):
         export = self.export()
-        c.approve_export(self.project, export, "zai", self.state)
+        c.approve_export(self.project, export, "zai", self.state, allow_future_edits=True)
         folder = c.save(self.bind(), self.state)
         with patch("recovery.summarize", side_effect=self.successful_export_summary):
             c.cycle(self.state)
@@ -612,7 +691,7 @@ class ContinuityTests(unittest.TestCase):
 
     def test_missing_pending_write_recovers_with_unchanged_transcript(self):
         export = self.export()
-        c.approve_export(self.project, export, "zai", self.state)
+        c.approve_export(self.project, export, "zai", self.state, allow_future_edits=True)
         binding = self.bind()
         pending = self.state / "pending" / (binding.stem + ".json")
         original_write = c.write
@@ -713,7 +792,7 @@ class ContinuityTests(unittest.TestCase):
 
     def test_corrupt_pending_is_preserved_and_repaired(self):
         export = self.export()
-        c.approve_export(self.project, export, "zai", self.state)
+        c.approve_export(self.project, export, "zai", self.state, allow_future_edits=True)
         binding = self.bind()
         folder = c.save(binding, self.state)
         pending = self.state / "pending" / (binding.stem + ".json")
@@ -738,7 +817,7 @@ class ContinuityTests(unittest.TestCase):
 
     def test_corrupt_queue_repair_never_resubmits_failed_or_attempting_input(self):
         export = self.export()
-        c.approve_export(self.project, export, "zai", self.state)
+        c.approve_export(self.project, export, "zai", self.state, allow_future_edits=True)
         binding = self.bind()
         folder = c.save(binding, self.state)
         pending = self.state / "pending" / (binding.stem + ".json")
@@ -865,7 +944,7 @@ class ContinuityTests(unittest.TestCase):
 
     def test_malformed_object_repair_preserves_submission_history(self):
         export = self.export()
-        c.approve_export(self.project, export, "zai", self.state)
+        c.approve_export(self.project, export, "zai", self.state, allow_future_edits=True)
         binding = self.bind()
         folder = c.save(binding, self.state)
         pending = self.state / "pending" / (binding.stem + ".json")
