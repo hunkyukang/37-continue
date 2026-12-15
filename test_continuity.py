@@ -1,4 +1,5 @@
 import io
+import shutil
 import json
 from pathlib import Path
 import subprocess
@@ -281,6 +282,7 @@ class ContinuityTests(unittest.TestCase):
         self.assertTrue(after[0]["commandWindows"].startswith("& '"))
         self.assertFalse(install_hooks.install(path, ("Stop",), "openai", backups))
 
+    @unittest.skipUnless(shutil.which("pwsh"), "pwsh not available")
     def test_windows_command_preserves_spaces_unicode_and_apostrophes(self):
         expected = "한글 O'Brien space"
         command = install_hooks.powershell_command([
@@ -412,6 +414,8 @@ class ContinuityTests(unittest.TestCase):
         self.assertTrue((folder / "SESSION.md").exists())
         self.assertTrue(c.read(folder / "metadata.json")["warnings"])
 
+    @unittest.skipUnless(shutil.which("pwsh") and (Path(c.__file__).parent / "poller/codex-limit-resume.ps1").exists(),
+                         "pwsh or retired poller script not available")
     def test_retired_entry_never_starts_or_kills_session(self):
         script = Path(c.__file__).parent / "poller/codex-limit-resume.ps1"
         result = subprocess.run(["pwsh", "-NoProfile", "-File", str(script), "-SessionId", "test"],

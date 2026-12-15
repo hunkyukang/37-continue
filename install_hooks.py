@@ -20,6 +20,10 @@ def powershell_command(arguments):
 
 def install(path, events, provider, backup_root):
     path = Path(path)
+    if path.is_symlink():
+        # atomic replace would silently swap the link for a regular file and
+        # leave the real config untouched; make the user resolve it first.
+        raise ValueError("Hook config is a symbolic link; refusing to replace it: " + str(path))
     original = path.read_bytes() if path.exists() else None
     data = json.loads(original.decode("utf-8-sig")) if original is not None else {}
     hooks = data.setdefault("hooks", {})
@@ -53,11 +57,12 @@ def install(path, events, provider, backup_root):
     if original is not None and json.loads(original.decode("utf-8-sig")) == data:
         return False
     backup_root = Path(backup_root)
-    backup_root.mkdir(parents=True, exist_ok=True)
+    recovery.private_mkdir(backup_root)
     if original is not None:
         backup = backup_root / (path.parent.name + "-" + path.name)
-        # Preserve the BOM and line endings without inheriting source permissions.
-        recovery.atomic_write(backup, original.decode("utf-8"))
+        # Preserve the exact bytes (BOM, line endings, encoding) without
+        # inheriting source permissions.
+        recovery.atomic_write_bytes(backup, original)
     if path.exists() and path.read_bytes() != original:
         raise RuntimeError("Configuration changed concurrently; refusing overwrite")
     path.parent.mkdir(parents=True, exist_ok=True)

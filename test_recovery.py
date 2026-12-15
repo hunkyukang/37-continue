@@ -91,12 +91,12 @@ class RecoveryTests(unittest.TestCase):
     def test_unreadable_session_does_not_abort_checkpoint(self):
         original = self.project / 'SESSION.md'
         original.write_text('previous', encoding='utf-8')
-        read = Path.read_text
+        real_open = Path.open
         def unreadable(path, *args, **kwargs):
             if path == original:
                 raise PermissionError('simulated locked note')
-            return read(path, *args, **kwargs)
-        with patch.object(Path, 'read_text', unreadable):
+            return real_open(path, *args, **kwargs)
+        with patch.object(Path, 'open', unreadable):
             folder = recovery.checkpoint(self.project, state=self.state)
         self.assertTrue((folder / 'SESSION.md').exists())
         self.assertTrue((folder.parent / 'latest.json').exists())
@@ -291,6 +291,58 @@ class RecoveryTests(unittest.TestCase):
                                "--transcript", str(self.transcript()), "--state", str(self.state)], capture_output=True)
         self.assertEqual(proc.returncode, 0, proc.stderr.decode(errors="replace"))
         self.assertEqual(len(list(self.state.glob("*/*/SESSION.md"))), 1)
+
+    @unittest.skipUnless(recovery.os.name == "posix", "POSIX permissions")
+    def test_state_directories_are_owner_only_despite_umask(self):
+        old_umask = recovery.os.umask(0o002)
+        try:
+            folder = recovery.checkpoint(self.project, self.transcript(), self.state)
+        finally:
+            recovery.os.umask(old_umask)
+        for directory in (self.state, folder.parent, folder):
+            self.assertEqual(directory.stat().st_mode & 0o777, 0o700, str(directory))
+
+    @unittest.skipUnless(recovery.os.name == "posix", "POSIX symlinks")
+    def test_reviewed_glm_input_symlink_is_refused(self):
+        secret = self.root / "secret.txt"
+        secret.write_text("SECRET", encoding="utf-8")
+        link = self.root / "reviewed-link.txt"
+        link.symlink_to(secret)
+        with self.assertRaises(ValueError):
+            recovery.read_reviewed_file(link)
+        self.assertEqual(recovery.read_reviewed_file(self.reviewed),
+                         "Synthetic reviewed project notes")
+
+    def test_mixed_project_transcript_tail_is_not_copied(self):
+        path = self.root / "mixed.jsonl"
+        path.write_text(
+            json.dumps({"type": "session_meta", "payload": {"cwd": str(self.project), "id": "test"}}) + "\n"
+            + json.dumps({"type": "event", "text": "mine"}) + "\n"
+            + json.dumps({"type": "session_meta", "payload": {"cwd": str(self.root), "id": "other"}}) + "\n"
+            + json.dumps({"type": "event", "text": "OTHER_PROJECT_SECRET"}) + "\n", encoding="utf-8")
+        folder = recovery.checkpoint(self.project, path, self.state)
+        self.assertFalse((folder / "transcript-tail.jsonl").exists())
+        warnings = json.loads((folder / "metadata.json").read_text(encoding="utf-8"))["warnings"]
+        self.assertTrue(any("another project" in warning for warning in warnings))
+
+    def test_oversized_session_note_is_truncated_with_warning(self):
+        (self.project / "SESSION.md").write_text("x" * 1_100_000, encoding="utf-8")
+        folder = recovery.checkpoint(self.project, self.transcript(), self.state)
+        self.assertEqual(len((folder / "SESSION.previous.md").read_bytes()), 1_000_000)
+        warnings = json.loads((folder / "metadata.json").read_text(encoding="utf-8"))["warnings"]
+        self.assertTrue(any("exceeds 1 MB" in warning for warning in warnings))
+
+    @unittest.skipUnless(recovery.os.name == "posix", "POSIX fsmonitor script")
+    def test_git_fsmonitor_from_repo_config_is_not_executed(self):
+        subprocess.run(["git", "init", "-q", str(self.project)], check=True)
+        marker = self.root / "FSMONITOR_RAN"
+        hook = self.root / "fsmonitor.sh"
+        hook.write_text("#!/bin/sh\ntouch " + str(marker) + "\n", encoding="utf-8")
+        hook.chmod(0o755)
+        subprocess.run(["git", "-C", str(self.project), "config", "core.fsmonitor", str(hook)],
+                       check=True)
+        recovery.checkpoint(self.project, self.transcript(), self.state)
+        self.assertFalse(marker.exists())
 
 
 if __name__ == "__main__":

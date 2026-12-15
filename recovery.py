@@ -17,6 +17,41 @@ def hidden_process():
     return {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
 
 
+def run_git(project, *arguments):
+    """Run read-only Git without executing repository-configured helpers.
+
+    A crafted .git/config can point core.fsmonitor at an arbitrary command;
+    plain `git status` would run it. Command-line -c overrides repository
+    and user configuration, so disable fsmonitor and the untracked cache.
+    """
+    return subprocess.run(
+        ["git", "--no-optional-locks", "-c", "core.fsmonitor=false",
+         "-c", "core.untrackedCache=false", "-C", str(project), *arguments],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=20, **hidden_process())
+
+
+def private_mkdir(path):
+    """Create missing directory components owner-only on POSIX.
+
+    Existing components are left untouched; newly created ones get 0o700
+    regardless of umask so group-writable umasks cannot expose state.
+    """
+    path = Path(path)
+    missing = []
+    cursor = path
+    while not cursor.exists():
+        missing.append(cursor)
+        if cursor.parent == cursor:
+            break
+        cursor = cursor.parent
+    for directory in reversed(missing):
+        directory.mkdir(mode=0o700)
+        if os.name == "posix":
+            os.chmod(directory, 0o700)
+    return path
+
+
 def records(path):
     with Path(path).open(encoding="utf-8-sig", errors="replace") as stream:
         for line in stream:
@@ -40,33 +75,54 @@ def metadata(path):
     return None
 
 
+MAX_TAIL_CHARS = 2_000_000
+MAX_LINE_CHARS = 262_144
+
+
 def transcript_snapshot(path, project, expected_session=None):
     tail = deque(maxlen=300)
+    tail_chars = 0
     verified = False
     count = 0
     try:
         # Verify and capture through one handle: rotation must not switch projects.
+        # Capture starts only at the verified metadata line, and a later
+        # metadata line for another project/session invalidates the tail.
         with Path(path).open(encoding="utf-8-sig", errors="replace") as stream:
             for line in stream:
-                tail.append(line)
-                if verified:
-                    continue
                 try:
                     obj = json.loads(line)
                 except ValueError:
-                    continue
-                if not isinstance(obj, dict):
-                    continue
-                count += 1
-                data = obj.get("payload", {}) if obj.get("type") == "session_meta" else obj
-                if isinstance(data, dict) and data.get("cwd"):
+                    obj = None
+                data = None
+                if isinstance(obj, dict):
+                    candidate = obj.get("payload", {}) if obj.get("type") == "session_meta" else obj
+                    if isinstance(candidate, dict) and candidate.get("cwd"):
+                        data = candidate
+                if data is not None:
                     if os.path.normcase(str(Path(data["cwd"]).resolve())) != os.path.normcase(str(project)):
+                        if verified:
+                            return None, ["Transcript contains another project's records; tail not copied."]
                         raise ValueError("Transcript cwd does not match project; refusing cross-project recovery")
-                    if expected_session is not None and data.get("id", data.get("sessionId")) != expected_session:
+                    session = data.get("id", data.get("sessionId"))
+                    if expected_session is not None and session != expected_session:
+                        if verified:
+                            return None, ["Transcript contains another session's records; tail not copied."]
                         raise ValueError("Transcript session does not match binding")
                     verified = True
-                elif count >= 101:
-                    break
+                elif not verified:
+                    count += 1
+                    if count >= 101:
+                        break
+                    continue
+                if len(line) > MAX_LINE_CHARS:
+                    line = line[:MAX_LINE_CHARS] + "\n[37_continue: oversized transcript line truncated]\n"
+                while tail and tail_chars + len(line) > MAX_TAIL_CHARS:
+                    tail_chars -= len(tail.popleft())
+                if len(tail) == tail.maxlen:
+                    tail_chars -= len(tail[0])
+                tail.append(line)
+                tail_chars += len(line)
     except OSError:
         if not verified:
             raise
@@ -97,20 +153,24 @@ def discover(home=None):
     return result
 
 
-def atomic_write(path, text):
+def atomic_write_bytes(path, content):
     path = Path(path)
     fd, temp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+        with os.fdopen(fd, "wb") as stream:
             if hasattr(os, "fchmod"):
                 os.fchmod(fd, 0o600)
-            stream.write(text)
+            stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temp, path)
     except BaseException:
         Path(temp).unlink(missing_ok=True)
         raise
+
+
+def atomic_write(path, text):
+    atomic_write_bytes(path, text.encode("utf-8"))
 
 
 def unlinked(path):
@@ -124,8 +184,20 @@ def unlinked(path):
     return path
 
 
+def default_state():
+    if os.name == "nt":
+        return Path(os.environ.get("LOCALAPPDATA", Path.home())) / "AgentContinuity"
+    legacy = Path.home() / "AgentContinuity"
+    xdg = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
+    current = xdg / "AgentContinuity"
+    # Keep using a pre-XDG state directory instead of orphaning checkpoints.
+    if legacy.exists() and not current.exists():
+        return legacy
+    return current
+
+
 def state_path(state=None, project=None):
-    state = Path(state or Path(os.environ.get("LOCALAPPDATA", Path.home())) / "AgentContinuity").resolve()
+    state = Path(state or default_state()).resolve()
     if project is not None and (state == project or project in state.parents):
         raise ValueError("Recovery state must be outside the project")
     # Also reject a sibling directory inside a repository or linked worktree.
@@ -143,15 +215,13 @@ def checkpoint(project, transcript=None, state=None, expected_session=None):
     key = hashlib.sha256(os.path.normcase(str(project)).encode()).hexdigest()[:16]
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:8]
     folder = state / key / stamp
-    unlinked(folder).mkdir(parents=True)
+    private_mkdir(unlinked(folder))
     git_state = "Git unavailable or directory is not a Git repository."
     try:
-        proc = subprocess.run(["git", "-C", str(project), "status", "--short", "--branch"],
-                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20, **hidden_process())
+        proc = run_git(project, "status", "--short", "--branch")
         if proc.returncode == 0:
             git_state = proc.stdout
-            head = subprocess.run(["git", "-C", str(project), "rev-parse", "HEAD"],
-                                  capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20, **hidden_process())
+            head = run_git(project, "rev-parse", "HEAD")
             if head.returncode == 0:
                 git_state += "\nHEAD: " + head.stdout.strip() + "\n"
     except (OSError, subprocess.TimeoutExpired):
@@ -163,11 +233,16 @@ def checkpoint(project, transcript=None, state=None, expected_session=None):
         before = unlinked(note_path).lstat()
         if not note_path.is_file() or before.st_nlink != 1:
             raise ValueError("Unsafe project note")
+        with note_path.open("rb") as stream:
+            raw = stream.read(1_000_001)
+        if len(raw) > 1_000_000:
+            warnings.append("SESSION.md exceeds 1 MB; only the first 1 MB was copied. Original unchanged.")
+            raw = raw[:1_000_000]
         try:
-            content = note_path.read_text(encoding="utf-8-sig")
+            content = raw.decode("utf-8-sig")
         except UnicodeError:
             warnings.append("SESSION.md is not UTF-8; unreadable characters replaced in the copy. Original unchanged.")
-            content = unlinked(note_path).read_text(encoding="utf-8-sig", errors="replace")
+            content = raw.decode("utf-8-sig", errors="replace")
         if not os.path.samestat(before, unlinked(note_path).lstat()):
             raise ValueError("Project note replaced while reading")
         previous = content
@@ -212,11 +287,37 @@ class ReviewedExport(os.PathLike):
         return str(self.path)
 
 
+def read_reviewed_file(path):
+    """Read a user-reviewed export file without following links.
+
+    The one-shot GLM input is sent to an external service, so it gets the
+    same link/identity checks as the queued export path: a symlink swapped
+    in after review must not redirect the upload to a sensitive file.
+    """
+    import stat as stat_module
+    path = unlinked(Path(path).absolute())
+    before = path.lstat()
+    if not stat_module.S_ISREG(before.st_mode) or before.st_nlink != 1:
+        raise ValueError("Reviewed input must be a regular file with a single link")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        if not os.path.samestat(before, opened):
+            raise ValueError("Reviewed input replaced while opening")
+        raw = stream.read(400_001)
+        after = os.fstat(stream.fileno())
+    if (len(raw) > 400_000 or not os.path.samestat(after, unlinked(path).lstat())
+            or opened.st_mtime_ns != after.st_mtime_ns or opened.st_size != after.st_size
+            or after.st_nlink != 1):
+        raise ValueError("Reviewed input changed while reading or is oversized")
+    return raw.decode("utf-8-sig")
+
+
 def summarize(folder, helper, reviewed_input, timeout=120):
     """Optional external model; never replaces the deterministic or last good notes."""
     folder = unlinked(Path(folder).absolute())
     context = (reviewed_input.text if isinstance(reviewed_input, ReviewedExport)
-               else Path(reviewed_input).read_text(encoding="utf-8-sig"))
+               else read_reviewed_file(reviewed_input))
     if not context.strip() or len(context) > 80000:
         raise ValueError("Reviewed input must contain 1..80000 characters")
     prompt = ("한국어 60줄 이내 인수인계 초안을 작성하라. 목표/현재 상태/남은 작업/핵심 경로. "
@@ -267,7 +368,7 @@ def main():
                     print(f"Skipped project incompatible with recovery state: {choice['project']}", file=sys.stderr)
                     continue
                 choices.append(choice)
-            state.mkdir(parents=True, exist_ok=True)
+            private_mkdir(state)
             atomic_write(state / "selection.json", json.dumps(choices, ensure_ascii=False))
             for n, item in enumerate(choices, 1):
                 print(f"{n}. {item['project']}")

@@ -23,7 +23,15 @@
 
 ## 빠른 시작
 
-요구사항: Python 3.10 이상. Windows를 우선 대상으로 개발됐고, 코어 저장·복구 경로는 Linux에서도 동작한다.
+요구사항: Python 3.10 이상.
+
+| 환경 | 지원 범위 |
+| --- | --- |
+| Linux | 지원. 체크포인트 저장·복구, 훅 설치·실행, 워커(`watch`), export 승인·요약 큐까지 동작한다. 기본 상태 경로는 `$XDG_STATE_HOME/AgentContinuity`(없으면 `~/.local/state/AgentContinuity`)이며, 기존 `~/AgentContinuity`가 있으면 그쪽을 계속 쓴다. 상태 디렉터리는 `0700`, 파일은 `0600`으로 만든다 |
+| Windows | 부분 지원. 코어 경로는 동작하지만 깨끗한 환경에서 훅·예약 작업 신규 설치는 아직 검증되지 않았다 |
+| macOS | 미검증. POSIX 경로를 타므로 동작할 가능성이 높지만 확인한 적 없다 |
+
+PowerShell 전용 기능(예약 작업 쿼터 폴러 등)은 이 저장소에 포함되지 않는다.
 
 ```sh
 # 체크포인트 저장
@@ -42,7 +50,7 @@ python continuity.py latest --project <프로젝트 경로>
 ## 개인정보와 보안
 
 - 체크포인트와 인수인계 파일에는 프로젝트 절대 경로와 전사문 일부가 들어갈 수 있다. 로컬 상태 디렉터리에만 저장되며, 이 저장소로 올라가지 않는다.
-- 원자적으로 저장하는 파일은 지원되는 OS에서 생성 시점부터 권한을 `0600`으로 제한한다. 체크포인트, 바인딩, 잠금 파일 경로의 심볼릭 링크를 거부하며, 프로젝트의 `SESSION.md`가 링크이면 복사하지 않고 경고를 기록한다. 상태 디렉터리는 다른 사용자가 변경할 수 없는 곳에 둔다.
+- 원자적으로 저장하는 파일은 지원되는 OS에서 생성 시점부터 권한을 `0600`으로 제한하고, 상태 디렉터리는 POSIX에서 `0700`으로 만든다. Git 상태 조회는 저장소 설정의 `core.fsmonitor` 같은 외부 명령을 실행하지 않도록 비활성화한 채 실행한다. 일회성 `--glm-input` 파일도 심링크를 거부하고 검토한 파일 그대로인지 확인한 뒤 전송한다. 체크포인트, 바인딩, 잠금 파일 경로의 심볼릭 링크를 거부하며, 프로젝트의 `SESSION.md`가 링크이면 복사하지 않고 경고를 기록한다. 상태 디렉터리는 다른 사용자가 변경할 수 없는 곳에 둔다.
 - 외부 요약은 기본적으로 꺼져 있다. 일회성 `recovery.py --glm --glm-input`에는 직접 검토한 파일을 지정한다. 자동 요약의 `approve-export`는 기본적으로 문자열 필드 `goal`, `current_state`, `next_steps`만 허용하고 검토한 JSON의 SHA-256을 저장한다. 내용 변경 시 또는 이전 버전에서 승인한 경우 다시 승인해야 한다.
 - Python 함수 `approve_export`도 기본적으로 승인한 내용을 고정한다(`allow_future_edits=False`). 이후 편집본도 전송하려면 CLI에서 `--allow-future-edits`를 사용하거나 Python에서 `allow_future_edits=True`를 지정한다. 경로, 상위 디렉터리 식별자, OS가 제공하는 소유자 정보를 확인하고 링크를 거부한다. 같은 소유자의 일반 파일 교체도 편집으로 인정하므로 신뢰하는 사람만 쓸 수 있는 위치를 사용한다. 변경본 전송 전 표준 오류에 경고하고 요약 결과에 `export_changed`를 기록한다.
 - 손상된 상태 파일은 원본 바이트를 보존한 채 복구를 시도한다.
@@ -50,7 +58,8 @@ python continuity.py latest --project <프로젝트 경로>
 
 ## 검증 상태
 
-- `python3 -m unittest test_recovery test_continuity`로 84개를 실행했다. Linux에서 81개 통과, 1개 스킵, 2개는 `pwsh`가 없어 오류가 발생했다. 임시 디렉터리는 Git 작업 트리 밖에 있어야 한다.
+- `python3 -m unittest test_recovery test_continuity`: Linux에서 95개 실행, 92개 통과, 3개 스킵(`pwsh` 필요 테스트 등). 임시 디렉터리는 Git 작업 트리 밖에 있어야 한다.
+- 깨끗한 임시 홈에서 훅 설치 → SessionStart/Stop 훅 → 체크포인트 저장 → 새 세션 복구 안내까지 실제 흐름을 확인했다(2026-12-15).
 - 훅·예약 작업 신규 설치 경로는 깨끗한 Windows 환경에서 아직 검증되지 않았다.
 
 ## 라이선스
@@ -84,7 +93,15 @@ A local-first agent session recovery tool. When an AI coding session (Codex, Cla
 
 ## Quick start
 
-Requires Python 3.10+. Developed Windows-first; the core save/recovery path also works on Linux.
+Requires Python 3.10+.
+
+| Environment | Support |
+| --- | --- |
+| Linux | Supported: checkpoint save/recovery, hook install/execution, worker (`watch`), export approval and summary queue. Default state path is `$XDG_STATE_HOME/AgentContinuity` (fallback `~/.local/state/AgentContinuity`); an existing `~/AgentContinuity` keeps being used. State directories are created `0700`, files `0600` |
+| Windows | Partial: core paths work, but fresh hook/scheduled-task installation on a clean machine is not yet verified |
+| macOS | Unverified: follows the POSIX paths, but never tested |
+
+PowerShell-only features (scheduled-task quota poller) are not included in this repository.
 
 ```sh
 python recovery.py --project <project path> --transcript <transcript path>
@@ -96,7 +113,7 @@ python continuity.py latest --project <project path>
 ## Privacy and security
 
 - Checkpoints may contain absolute project paths and transcript excerpts. They stay in the local state directory and are never committed here.
-- Atomic writes use owner-only permissions (`0600`) from creation where supported. Checkpoint, binding and lock paths reject symlinks. A linked project `SESSION.md` is skipped with a warning. Keep state private because path checks cannot prevent every concurrent directory swap.
+- Atomic writes use owner-only permissions (`0600`) from creation where supported, and state directories are created `0700` on POSIX. Git status checks run with repository-configured helpers such as `core.fsmonitor` disabled. The one-shot `--glm-input` file also rejects symlinks and is identity-checked before sending. Checkpoint, binding and lock paths reject symlinks. A linked project `SESSION.md` is skipped with a warning. Keep state private because path checks cannot prevent every concurrent directory swap.
 - External summarization is off by default. For a one-time `recovery.py --glm --glm-input` request, review the input file yourself. For queued summaries, `continuity.py approve-export` pins the SHA-256 of the validated JSON by default. Only the three string fields `goal`, `current_state`, and `next_steps` are allowed. Review and approve again after changes or when upgrading from an older approval.
 - The Python function `approve_export` also pins content by default (`allow_future_edits=False`). To include subsequent edits, use `--allow-future-edits` on the CLI or pass `allow_future_edits=True` in Python. Both modes reject links and check the path, parent directory identity and OS-reported owner. Editable approval accepts same-owner regular file replacements so editors can save atomically. Anyone able to make such edits could cause new text to be sent. Keep the export in a trusted directory. The worker warns on stderr before sending changed content and records `export_changed` in the summary result.
 - Corrupt state files are recovered while preserving the original bytes.
@@ -104,7 +121,8 @@ python continuity.py latest --project <project path>
 
 ## Verification status
 
-- `python3 -m unittest test_recovery test_continuity` ran 84 tests on Linux. 81 passed, 1 skipped and 2 errored because `pwsh` was unavailable. The temporary directory must be outside Git worktrees.
+- `python3 -m unittest test_recovery test_continuity`: 95 tests on Linux, 92 passed, 3 skipped (including `pwsh`-only tests). The temporary directory must be outside Git worktrees.
+- Verified end to end in a clean temporary home: hook install, SessionStart/Stop hooks, checkpoint save, and previous-checkpoint surfacing in a new session (2026-12-15).
 - Fresh hook/scheduled-task installation on a clean Windows machine is not yet verified.
 
 ## License

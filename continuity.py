@@ -27,14 +27,14 @@ def read(path):
 
 def write(path, value):
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    recovery.private_mkdir(path.parent)
     recovery.atomic_write(path, json.dumps(value, ensure_ascii=False, indent=2))
 
 
 @contextmanager
 def lock(path, timeout=0):
     path = recovery.unlinked(Path(path).absolute())
-    path.parent.mkdir(parents=True, exist_ok=True)
+    recovery.private_mkdir(path.parent)
 
     def open_lock(name, flags):
         return os.open(name, flags | getattr(os, "O_NOFOLLOW", 0), 0o600)
@@ -146,11 +146,10 @@ def publish_pointer(project, folder, session):
     target = project / ".continue"
     if target.resolve() != target or (target.exists() and not target.is_dir()):
         raise ValueError("Unsafe .continue directory")
-    proc = subprocess.run(["git", "-C", str(project), "ls-files", "--", ".continue"],
-                          capture_output=True, text=True, timeout=10, **recovery.hidden_process())
+    proc = recovery.run_git(project, "ls-files", "--", ".continue")
     if proc.returncode == 0 and proc.stdout.strip():
         raise ValueError(".continue already contains tracked files")
-    target.mkdir(exist_ok=True)
+    recovery.private_mkdir(target)
     for name in (".gitignore", "latest.json", key(session) + ".json"):
         if (target / name).is_symlink():
             raise ValueError("Unsafe pointer link")
@@ -210,7 +209,7 @@ def remember_summary(project, folder, digest, state):
         raise ValueError("Unsafe summary artifact directory")
     artifact = artifact_folder / "SESSION.ai-draft.md"
     with lock(root(state) / "locks" / ("artifact-" + key(str(artifact)) + ".lock"), timeout=10):
-        artifact_folder.mkdir(parents=True, exist_ok=True)
+        recovery.private_mkdir(artifact_folder)
         if artifact.exists():
             if artifact.is_symlink() or artifact.read_bytes() != content:
                 raise ValueError("Immutable summary artifact conflict")
@@ -227,7 +226,7 @@ def preserve_corrupt_queue(pending, state):
     directory = state / "queue-corruption"
     if directory.resolve() != directory:
         raise ValueError("Unsafe queue backup directory")
-    directory.mkdir(parents=True, exist_ok=True)
+    recovery.private_mkdir(directory)
     backup = directory / (pending.stem + "-" + hashlib.sha256(content).hexdigest() + ".bin")
     if backup.exists():
         if backup.is_symlink() or backup.read_bytes() != content:
