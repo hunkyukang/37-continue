@@ -60,6 +60,7 @@ python continuity.py latest --project <프로젝트 경로>
 
 - `python3 -m unittest test_recovery test_continuity`: Linux에서 95개 실행, 92개 통과, 3개 스킵(`pwsh` 필요 테스트 등). 임시 디렉터리는 Git 작업 트리 밖에 있어야 한다.
 - 깨끗한 임시 홈에서 훅 설치 → SessionStart/Stop 훅 → 체크포인트 저장 → 새 세션 복구 안내까지 실제 흐름을 확인했다(2026-12-15).
+- Linux에서 실제 Codex 클라이언트(codex-cli 0.177.3)가 훅을 실행하는 것을 확인했다(2026-12-15): Stop 훅이 체크포인트를 만들고, 다음 새 세션 SessionStart 훅이 이전 체크포인트 경로를 컨텍스트에 주입했다. 단, Codex 훅 신뢰 승인이 필요하다. 신뢰 승인 전에는 비대화형 `codex exec`에서 훅이 조용히 실행되지 않았다. 대화형 세션의 `/hooks`에서 검토·승인하라.
 - 훅·예약 작업 신규 설치 경로는 깨끗한 Windows 환경에서 아직 검증되지 않았다.
 
 ## 라이선스
@@ -123,6 +124,7 @@ python continuity.py latest --project <project path>
 
 - `python3 -m unittest test_recovery test_continuity`: 95 tests on Linux, 92 passed, 3 skipped (including `pwsh`-only tests). The temporary directory must be outside Git worktrees.
 - Verified end to end in a clean temporary home: hook install, SessionStart/Stop hooks, checkpoint save, and previous-checkpoint surfacing in a new session (2026-12-15).
+- Verified on Linux with the real Codex client (codex-cli 0.177.3, 2026-12-15): the Stop hook created a checkpoint and the next session's SessionStart hook injected the previous checkpoint path into context. Codex hook trust approval is required; before approval, hooks silently did not run under non-interactive `codex exec`. Review and approve them via `/hooks` in an interactive session.
 - Fresh hook/scheduled-task installation on a clean Windows machine is not yet verified.
 
 ## License
