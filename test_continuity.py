@@ -1,4 +1,5 @@
 import io
+import os
 import shutil
 import json
 from pathlib import Path
@@ -25,6 +26,120 @@ class ContinuityTests(unittest.TestCase):
         self.transcript = self.base / "test.jsonl"
         self.transcript.write_text(json.dumps({"type": "session_meta", "payload": {
             "cwd": str(self.project), "id": "session-A"}}) + "\n", encoding="utf-8")
+
+    def test_status_inventory_and_project(self):
+        bucket = self.state / c.project_key(self.project)
+        stamp = "20261201T121314-0123abcd"
+        folder = bucket / stamp
+        other = self.state / ("A" * 16) / stamp
+        for path in (folder, other, self.state / "unrelated" / stamp,
+                     bucket / "summary-abc", self.state / "config-backups" / stamp):
+            path.mkdir(parents=True)
+            (path / "SESSION.md").write_bytes(b"abc")
+        (folder / "nested").mkdir()
+        (folder / "nested/data").write_bytes(b"12")
+        c.write(bucket / "latest.json", {"project": str(self.project.resolve()),
+                                         "checkpoint": str(folder.resolve())})
+        for name in ("bindings", "policies", "summary-results", "worker-starts"):
+            c.write(self.state / name / "1.json", {})
+        for name in ("locks/a.lock", "queue-corruption/a.bin", "pending/bad.json"):
+            path = self.state / name
+            path.parent.mkdir()
+            path.write_bytes(b"{")
+        c.write(self.state / "pending/done.json", {"result": "draft_created"})
+        c.write(self.state / "pending/active.json", {"result": "export_reapproval_required"})
+        before = {p: p.read_bytes() for p in self.state.rglob("*") if p.is_file()}
+        report = c.status(self.state, self.project)
+        self.assertEqual(report["total_bytes"], sum(map(len, before.values())))
+        self.assertEqual((report["checkpoints"], report["checkpoint_bytes"]), (2, 8))
+        self.assertEqual((report["project_checkpoints"], report["project_checkpoint_bytes"]), (1, 5))
+        self.assertEqual(report["latest"], str(folder.resolve()))
+        self.assertEqual(report["pending"], 3)
+        for key in ("pending_terminal", "bindings", "policies", "summary_results", "worker_starts",
+                    "queue_corruption", "config_backups", "locks", "summary_artifacts"):
+            self.assertEqual(report[key], 1, key)
+        self.assertEqual(before, {p: p.read_bytes() for p in self.state.rglob("*") if p.is_file()})
+        (bucket / "latest.json").write_bytes(b"invalid")
+        self.assertIsNone(c.status(self.state, self.project)["latest"])
+
+    def test_status_inside_git_worktree_is_read_only(self):
+        (self.base / ".git").mkdir()
+        bucket = self.state / c.project_key(self.project)
+        folder = bucket / "20261201T121314-0123abcd"
+        folder.mkdir(parents=True)
+        (folder / "SESSION.md").write_bytes(b"abc")
+        c.write(bucket / "latest.json", {"project": str(self.project.resolve()),
+                                         "checkpoint": str(folder.resolve())})
+        before = set(self.base.rglob("*"))
+        report = c.status(self.state, self.project)
+        self.assertEqual((report["checkpoints"], report["checkpoint_bytes"]), (1, 3))
+        self.assertEqual(report["latest"], str(folder.resolve()))
+        self.assertEqual(set(self.base.rglob("*")), before)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX symbolic links")
+    def test_status_counts_links_without_following(self):
+        folder = self.state / c.project_key(self.project) / "20261201T121314-0123abcd"
+        folder.mkdir(parents=True)
+        links = [folder / "loop", self.state / "pending", folder.parent / "20261201T121314-12345678"]
+        for path in links:
+            path.symlink_to(self.base, target_is_directory=True)
+        report = c.status(self.state, self.project)
+        self.assertEqual(report["total_bytes"], sum(p.lstat().st_size for p in links))
+        self.assertEqual(report["checkpoint_bytes"], links[0].lstat().st_size)
+        self.assertEqual(report["checkpoints"], 1)
+        self.assertEqual(report["pending"], 0)
+        self.assertEqual(c.status(links[1])["total_bytes"], links[1].lstat().st_size)
+
+    def test_status_missing_state_cli(self):
+        args = ["continuity.py", "status", "--project", str(self.project), "--state", str(self.state)]
+        with patch.object(sys, "argv", args), patch("sys.stdout", new_callable=io.StringIO) as output:
+            c.main()
+        self.assertIn("total bytes: 0", output.getvalue())
+        self.assertIn("project checkpoints: 0", output.getvalue())
+        self.assertIn("latest: none", output.getvalue())
+        self.assertFalse(self.state.exists())
+
+    def test_status_retention(self):
+        with patch.dict(os.environ):
+            name = "CONTINUE_KEEP_CHECKPOINTS"
+            os.environ.pop(name, None)
+            self.assertEqual(c.status(self.state)["keep_checkpoints"], 20)
+            for value in ("0", "-2", "invalid", "7"):
+                os.environ[name] = value
+                self.assertEqual(c.status(self.state)["keep_checkpoints"],
+                                 7 if value == "7" else "disabled")
+
+    def test_config_backup_cap(self):
+        directory = self.state / "config-backups"
+        directory.mkdir(parents=True)
+        names = [f"20261201T121314-{i:08x}" for i in range(24)]
+        for name in reversed(names):
+            (directory / name).mkdir()
+            (directory / name / "config").write_bytes(b"data")
+        unrelated = directory / "manual" / names[0]
+        unrelated.mkdir(parents=True)
+        matching_file = directory / "20271201T121314-aaaaaaaa"
+        matching_file.touch()
+        if os.name == "posix":
+            link = directory / "20281201T121314-aaaaaaaa"
+            link.symlink_to(unrelated, target_is_directory=True)
+        install_hooks.trim_config_backups(directory)
+        self.assertEqual([n for n in names if (directory / n).exists()], names[-20:])
+        self.assertTrue(unrelated.is_dir())
+        self.assertTrue(matching_file.is_file())
+        if os.name == "posix":
+            self.assertTrue(link.is_symlink())
+
+    def test_backup_cleanup_only_after_successful_install(self):
+        with patch("recovery.state_path", return_value=self.state), \
+                patch.object(install_hooks, "install") as install, \
+                patch.object(install_hooks, "trim_config_backups") as trim, patch("sys.stdout"):
+            install.side_effect = [True, ValueError, False, False]
+            with self.assertRaises(ValueError):
+                install_hooks.main()
+            trim.assert_not_called()
+            install_hooks.main()
+            trim.assert_called_once_with(self.state / "config-backups")
 
     def bind(self, provider="openai"):
         return c.register(self.project, self.transcript, "session-A", provider, self.state)
@@ -469,7 +584,7 @@ class ContinuityTests(unittest.TestCase):
                "openai", self.state)
         self.assertNotEqual(first, c.latest(self.project, self.state))
 
-    def test_two_sessions_same_project_have_separate_bindings_and_pointers(self):
+    def test_two_sessions_keep_separate_bindings_and_only_current_pointer(self):
         one = self.bind()
         other = self.base / "other.jsonl"
         other.write_text(json.dumps({"cwd": str(self.project), "sessionId": "session-B"}) + "\n")
@@ -477,7 +592,8 @@ class ContinuityTests(unittest.TestCase):
         c.save(one, self.state)
         c.save(two, self.state)
         self.assertNotEqual(one, two)
-        self.assertTrue((self.project / ".continue" / (c.key("session-A") + ".json")).exists())
+        self.assertTrue(one.exists() and two.exists())
+        self.assertFalse((self.project / ".continue" / (c.key("session-A") + ".json")).exists())
         self.assertTrue((self.project / ".continue" / (c.key("session-B") + ".json")).exists())
 
     def test_pointer_failure_keeps_local_checkpoint(self):
@@ -555,7 +671,6 @@ class ContinuityTests(unittest.TestCase):
         c.approve_export(self.project, export, "zai", self.state, allow_future_edits=True)
         c.save(self.bind(), self.state)
         with patch("recovery.summarize", return_value="failed_or_timeout") as helper:
-            c.cycle(self.state)
             c.cycle(self.state)
             self.assertEqual(helper.call_count, 1)
             data = c.read(export)
@@ -717,9 +832,192 @@ class ContinuityTests(unittest.TestCase):
         c.write(self.state / "summary-results/result.json",
                 {"status": "draft_created", "checkpoint": str(source), "draft": str(draft)})
         self.checkpoint()
-        self.assertTrue(source.exists())
+        # The marker needs the draft for reuse. Its source is only an audit reference.
+        self.assertFalse(source.exists())
         self.assertEqual(draft.read_text(), "saved draft")
         self.assertFalse(obsolete.exists())
+
+    @patch.dict(c.os.environ, CONTINUE_KEEP_CHECKPOINTS="1")
+    def test_terminal_jobs_are_audit_only_and_other_jobs_retry(self):
+        terminal = ("draft_created", "draft_reused_same_export", "already_attempted",
+                    "legacy_success_unverifiable")
+        jobs = {}
+        for result in (*terminal, "export_reapproval_required", "unknown", None):
+            folder = self.checkpoint()
+            job = self.state / "pending" / (str(result) + ".json")
+            task = {"checkpoint": str(folder)}
+            if result:
+                task["result"] = result
+            c.write(job, task)
+            jobs[result] = (folder, job, task)
+        self.checkpoint()
+        with patch("continuity.process_summary", return_value="not_approved") as process:
+            c.cycle(self.state)
+        retried = [call.args[0] for call in process.call_args_list]
+        for result, (folder, job, task) in jobs.items():
+            with self.subTest(result=result):
+                self.assertEqual(folder.exists(), result not in terminal)
+                self.assertEqual(job in retried, result not in terminal)
+                self.assertEqual(c.read(job), task)
+
+    @patch.dict(c.os.environ, CONTINUE_KEEP_CHECKPOINTS="1")
+    def test_binding_protection_ends_when_pending_target_changes(self):
+        binding = self.bind()
+        saved = c.save(binding, self.state)
+        job = self.state / "pending" / binding.name
+        task = dict(c.read(job), result="draft_created")
+        c.write(job, task)
+        other = self.checkpoint()
+        self.assertTrue(saved.exists())
+        c.write(job, dict(task, checkpoint=str(other)))
+        self.checkpoint()
+        self.assertFalse(saved.exists())
+        self.assertFalse(other.exists())
+
+    @patch.dict(c.os.environ, CONTINUE_KEEP_CHECKPOINTS="1")
+    def test_invalid_pending_skips_pruning(self):
+        old = self.checkpoint()
+        for task in ({"checkpoint": ""}, {"checkpoint": str(old), "result": []}):
+            c.write(self.state / "pending/job.json", task)
+            new = self.checkpoint()
+            self.assertTrue(old.exists())
+            self.assertTrue(any("pruning" in w for w in c.read(new / "metadata.json")["warnings"]))
+
+    def test_registration_only_cleans_missing_transcripts_in_same_project(self):
+        old = self.bind()
+        other = self.base / "other"
+        other.mkdir()
+
+        def register(project):
+            path = project / "other.jsonl"
+            path.write_text(json.dumps({"cwd": str(project), "sessionId": "B"}) + "\n")
+            return c.register(project, path, "B", "unknown", self.state)
+
+        c.os.utime(old, (1, 1))
+        current = register(self.project)
+        self.assertTrue(old.exists())
+        self.transcript.unlink()
+        foreign = register(other)
+        self.assertTrue(old.exists())
+        with c.lock(self.state / "locks" / (old.stem + ".lock")):
+            register(self.project)
+            self.assertTrue(old.exists())
+        register(self.project)
+        self.assertFalse(old.exists())
+        self.assertTrue(current.exists() and foreign.exists())
+
+    def test_registration_respects_pending_and_skips_corrupt_bindings(self):
+        current = self.bind()
+        old = current.with_name("old.json")
+        corrupt = current.with_name("corrupt.json")
+        corrupt.write_text("{")
+        c.write(old, dict(c.read(current), session="old", transcript=str(self.base / "missing")))
+        job = self.state / "pending" / old.name
+        for result in ("export_reapproval_required", "unknown", "already_attempted"):
+            c.write(job, {"binding": str(old), "checkpoint": str(self.checkpoint()), "result": result})
+            self.bind()
+            self.assertEqual(old.exists(), result != "already_attempted")
+            self.assertTrue(job.exists() and corrupt.exists())
+
+    @unittest.skipUnless(c.os.name == "posix", "POSIX symlinks")
+    def test_registration_skips_linked_bindings_and_pending_jobs(self):
+        current = self.bind()
+        old = current.with_name("old.json")
+        link = current.with_name("linked.json")
+        c.write(old, dict(c.read(current), session="old", transcript=str(self.base / "missing")))
+        link.symlink_to(old)
+        job = self.state / "pending" / old.name
+        job.parent.mkdir()
+        job.symlink_to(self.base / "absent")
+        self.bind()
+        self.assertTrue(old.exists() and link.is_symlink())
+        job.unlink()
+        with patch.object(Path, "unlink", side_effect=PermissionError):
+            self.assertEqual(self.bind(), current)
+        self.assertTrue(old.exists())
+
+    def test_session_pointer_cleanup_preserves_unrelated_files(self):
+        folder = self.checkpoint()
+        target = self.project / ".continue"
+        c.publish_pointer(self.project, folder, "old")
+        old = target / (c.key("old") + ".json")
+        foreign = target / (c.key("foreign") + ".json")
+        corrupt = target / (c.key("corrupt") + ".json")
+        c.write(foreign, {"project": "other"})
+        corrupt.write_text("{")
+        c.write(target / "notes.json", c.read(old))
+        if c.os.name == "posix":
+            link = target / (c.key("link") + ".json")
+            link.symlink_to(target / "notes.json")
+        c.publish_pointer(self.project, folder, "new")
+        self.assertFalse(old.exists())
+        self.assertTrue(foreign.exists() and corrupt.exists() and (target / "notes.json").exists())
+        self.assertEqual(c.read(target / "latest.json")["session"], "new")
+        if c.os.name == "posix":
+            self.assertTrue(link.is_symlink())
+
+    def test_pointer_cleanup_preserves_malformed_same_project_records(self):
+        folder = self.checkpoint()
+        target = self.project / ".continue"
+        record = dict(project=str(self.project.resolve()), session="old", checkpoint=str(folder))
+        malformed = [
+            {"project": record["project"]}, dict(record, extra=True),
+            dict(record, session=""), dict(record, session=42), dict(record, checkpoint=[]),
+            dict(record, checkpoint=str(Path(folder.parent.name) / folder.name)),
+            dict(record, checkpoint=str(folder.parent / "notes")),
+            dict(record, checkpoint=str(self.state / ("g" * 16) / folder.name)),
+        ]
+        paths = [target / (c.key(str(i)) + ".json") for i in range(len(malformed))]
+        for path, data in zip(paths, malformed):
+            c.write(path, data)
+        c.publish_pointer(self.project, folder, "new")
+        for path, data in zip(paths, malformed):
+            with self.subTest(record=data):
+                self.assertEqual(c.read(path), data)
+
+    def test_worker_starts_keep_newest_numeric_files(self):
+        starts = self.state / "worker-starts"
+        for n in range(25):
+            c.write(starts / f"{n}.json", {})
+        c.write(starts / "other.json", {})
+        (starts / "100.json").mkdir()
+        if c.os.name == "posix":
+            (starts / "101.json").symlink_to(starts / "other.json")
+        with patch.object(sys, "argv", ["continuity.py", "watch", "--once", "--state", str(self.state)]):
+            c.main()
+        kept = [int(p.stem) for p in starts.iterdir()
+                if p.stem.isdigit() and not p.is_symlink() and p.is_file()]
+        self.assertEqual(len(kept), 20)
+        self.assertEqual(sorted(kept)[:-1], list(range(6, 25)))
+        self.assertTrue((starts / "other.json").exists())
+        if c.os.name == "posix":
+            self.assertTrue((starts / "101.json").is_symlink())
+
+    def test_queue_backups_keep_newest_by_mtime_and_preserved_file(self):
+        directory = self.state / "queue-corruption"
+        directory.mkdir(parents=True)
+        job = self.base / (c.key("session") + ".json")
+        job.write_bytes(b"bad")
+        c.preserve_corrupt_queue(job, self.state)
+        preserved = next(directory.iterdir())
+        c.os.utime(preserved, (1, 1))
+        backups = []
+        for n in range(25):
+            path = directory / f"{job.stem}-{100-n:064x}.bin"
+            path.write_bytes(b"old")
+            c.os.utime(path, (10+n, 10+n))
+            backups.append(path)
+        unrelated = directory / "other.bin"
+        unrelated.touch()
+        if c.os.name == "posix":
+            link = directory / f"{job.stem}-{'f'*64}.bin"
+            link.symlink_to(unrelated)
+        c.preserve_corrupt_queue(job, self.state)
+        self.assertEqual(preserved.read_bytes(), b"bad")
+        self.assertEqual([p for p in backups if p.exists()], backups[-19:])
+        self.assertTrue(unrelated.exists())
+        if c.os.name == "posix":
+            self.assertTrue(link.is_symlink())
 
     @patch.dict(c.os.environ, CONTINUE_KEEP_CHECKPOINTS="1")
     def test_binding_protects_checkpoint_after_interrupted_queue_publication(self):
@@ -736,6 +1034,40 @@ class ContinuityTests(unittest.TestCase):
         self.assertTrue((saved / "SESSION.md").is_file())
         self.assertIsNone(c.save(binding, self.state))
         self.assertEqual(c.read(pending)["checkpoint"], str(saved))
+
+    @patch.dict(c.os.environ, CONTINUE_KEEP_CHECKPOINTS="1")
+    def test_newer_binding_survives_pruning_until_queue_recovery(self):
+        binding = self.bind()
+        first = c.save(binding, self.state)
+        pending = self.state / "pending" / binding.name
+        with self.transcript.open("a") as stream:
+            stream.write('{"type":"new_data"}\n')
+        with patch("continuity.queue_checkpoint", side_effect=OSError("interrupted")):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                c.save(binding, self.state)
+        saved = Path(c.read(binding)["checkpoint"])
+        self.assertNotEqual(saved, first)
+        self.assertEqual(c.read(pending)["checkpoint"], str(first))
+        self.checkpoint()
+        self.assertTrue((saved / "SESSION.md").is_file())
+        self.assertIsNone(c.save(binding, self.state))
+        self.assertEqual(c.read(pending)["checkpoint"], str(saved))
+
+    @patch.dict(c.os.environ, CONTINUE_KEEP_CHECKPOINTS="1")
+    def test_missing_comparison_timestamp_aborts_pruning(self):
+        binding = self.bind()
+        saved = c.save(binding, self.state)
+        other = self.checkpoint()
+        pending = self.state / "pending" / binding.name
+        c.write(pending, dict(c.read(pending), checkpoint=str(other), result="draft_created"))
+        for folder in (saved, other):
+            metadata = folder / "metadata.json"
+            data = c.read(metadata)
+            c.write(metadata, {k: v for k, v in data.items() if k != "created_ns"})
+            new = self.checkpoint()
+            self.assertTrue(saved.exists() and other.exists())
+            self.assertTrue(any("pruning" in w for w in c.read(new / "metadata.json")["warnings"]))
+            c.write(metadata, data)
 
     @patch.dict(c.os.environ, CONTINUE_KEEP_CHECKPOINTS="1")
     def test_unreadable_binding_skips_pruning_until_readable(self):
@@ -965,12 +1297,13 @@ class ContinuityTests(unittest.TestCase):
         export = self.export()
         c.approve_export(self.project, export, "zai", self.state, allow_future_edits=True)
         folder = c.save(self.bind(), self.state)
+        pending = next((self.state / "pending").glob("*.json"))
         with patch("recovery.summarize", side_effect=self.successful_export_summary) as helper:
             for goal in ("A", "B", "A"):
                 data = c.read(export)
                 data["goal"] = goal
                 c.write(export, data)
-                c.cycle(self.state)
+                c.process_summary(pending, self.state)
                 self.assertEqual((folder / "SESSION.ai-draft.md").read_text(), "DRAFT:" + goal)
                 self.assertEqual(c.read(folder / "handoff-input.json")["goal"], goal)
                 last = c.read(folder.parent / "last-good-summary.json")
@@ -982,6 +1315,7 @@ class ContinuityTests(unittest.TestCase):
         export = self.export()
         c.approve_export(self.project, export, "zai", self.state, allow_future_edits=True)
         folder = c.save(self.bind(), self.state)
+        pending = next((self.state / "pending").glob("*.json"))
         with patch("recovery.summarize", side_effect=self.successful_export_summary):
             c.cycle(self.state)
         last = c.last_good_summary(self.project, self.state)
@@ -990,7 +1324,7 @@ class ContinuityTests(unittest.TestCase):
         data["goal"] = "B"
         c.write(export, data)
         with patch("recovery.summarize", return_value="failed"):
-            c.cycle(self.state)
+            c.process_summary(pending, self.state)
         c.recovery.atomic_write(folder / "SESSION.ai-draft.md", "MUTATED_DISPLAY")
         self.assertEqual(last.read_text(), expected)
         self.assertEqual(c.last_good_summary(self.project, self.state), last)
@@ -999,11 +1333,12 @@ class ContinuityTests(unittest.TestCase):
         export = self.export()
         c.approve_export(self.project, export, "zai", self.state)
         folder = c.save(self.bind(), self.state)
+        pending = next((self.state / "pending").glob("*.json"))
         with patch("recovery.summarize", side_effect=self.successful_export_summary) as helper:
             c.cycle(self.state)
             expected = (folder / "SESSION.ai-draft.md").read_text()
             c.recovery.atomic_write(folder / "SESSION.ai-draft.md", "WRONG_DISPLAY")
-            c.cycle(self.state)
+            c.process_summary(pending, self.state)
         self.assertEqual((folder / "SESSION.ai-draft.md").read_text(), expected)
         self.assertEqual(helper.call_count, 1)
 
@@ -1309,7 +1644,7 @@ class ContinuityTests(unittest.TestCase):
                 c.write(export, data)
                 if status == "draft_created":
                     with patch("recovery.summarize", side_effect=self.successful_export_summary):
-                        c.cycle(self.state)
+                        c.process_summary(pending, self.state)
                 digest = c.key(c.clean_export(export))
                 marker = self.state / "summary-results" / (c.key(str(self.project) + digest) + ".json")
                 if status != "draft_created":

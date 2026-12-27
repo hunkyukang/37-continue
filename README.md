@@ -1,5 +1,7 @@
 # 37_continue
 
+[![Tests](https://github.com/hunkyukang/37-continue/actions/workflows/test.yml/badge.svg)](https://github.com/hunkyukang/37-continue/actions/workflows/test.yml)
+
 로컬 우선 에이전트 세션 복구 도구. AI 코딩 세션(Codex, Claude Code 등)의 사용량이 소진되거나 세션이 끊겨도, 작업 위치와 상태를 로컬 체크포인트로 남겨 다른 AI나 사람이 이어받을 수 있게 한다.
 
 ## 원칙
@@ -40,6 +42,10 @@ python recovery.py --project <프로젝트 경로> --transcript <세션 전사�
 # 저장된 체크포인트 목록
 python recovery.py --list
 
+# 읽기 전용 상태 조회 (전체 사용량과 프로젝트별 체크포인트)
+python continuity.py status
+python continuity.py status --project <프로젝트 경로> --state <상태 경로>
+
 # 세션 저장 / 최신 인수인계 조회
 python continuity.py save --project <프로젝트 경로> --transcript <전사문 경로>
 python continuity.py latest --project <프로젝트 경로>
@@ -51,8 +57,13 @@ python continuity.py latest --project <프로젝트 경로>
 
 - 날짜나 경과 시간으로 삭제하지 않는다. 해당 프로젝트에 새 체크포인트를 저장할 때만 정리한다. 조회하거나 다른 프로젝트를 저장해도 휴면 프로젝트의 최신 체크포인트는 계속 남는다.
 - 프로젝트별로 최신 20개를 유지한다. 환경 변수 `CONTINUE_KEEP_CHECKPOINTS`에 양의 정수를 지정하면 개수를 바꿀 수 있다. 0, 음수, 정수가 아닌 값을 지정하면 정리를 중단한다.
-- 새 체크포인트, 프로젝트 상태 폴더의 `latest.json`, `state/bindings/*.json`, `state/pending/*.json`이 가리키는 체크포인트, 보관 중인 전사문 사본의 원본은 개수와 관계없이 보호한다. 직전 체크포인트와 전사문 끝부분이 같으면 파일을 다시 복사하지 않고 `metadata.json`의 `transcript_tail_dedup_from`에 원본 폴더를 기록한다.
-- `summary-results/*.json`이 가리키는 체크포인트와 초안의 상위 폴더도 보호한다. 바인딩 파일을 읽을 수 없거나 형식이 잘못된 경우 또는 요약 잠금을 얻을 수 없는 경우 이번 정리를 건너뛴다. 정리 경고는 `metadata.json`과 `latest.json`에 기록한다.
+- 새 체크포인트, 프로젝트 상태 폴더의 `latest.json` 대상, 보관 중인 전사문 끝부분의 원본은 항상 보호한다. 직전 체크포인트와 끝부분이 같으면 다시 복사하지 않고 `metadata.json`의 `transcript_tail_dedup_from`에 원본 폴더를 기록한다.
+- `state/pending` 작업의 결과가 `draft_created`, `draft_reused_same_export`, `already_attempted`, `legacy_success_unverifiable` 중 하나이면 같은 바인딩의 다음 체크포인트가 작업 파일을 덮어쓸 때까지 해당 파일을 감사 기록으로 보관한다. 그동안 워커는 이 작업을 건너뛰며 작업 자체는 체크포인트를 보호하지 않는다. 결과가 없거나 알 수 없는 경우와 `export_reapproval_required` 등 그 밖의 결과는 체크포인트를 보호하고 재시도한다.
+- 바인딩은 같은 이름의 작업이 없거나, 작업이 같은 체크포인트를 가리키거나, 바인딩의 체크포인트가 작업의 체크포인트보다 최신이면 해당 체크포인트를 보호한다. 두 대상이 다르면 각 `metadata.json`의 `created_ns`를 비교하며, 어느 한쪽이라도 값이 없거나 유효하지 않으면 이번 정리를 건너뛴다. `summary-results` 기록은 초안의 상위 폴더만 보호하며 원본 체크포인트는 따로 보호하지 않는다. 보호 대상 때문에 보관 개수를 초과할 수 있다. 보호 상태를 읽거나 검증할 수 없거나 요약 잠금을 얻을 수 없으면 이번 정리를 건너뛰고 `metadata.json`과 `latest.json`에 경고를 기록한다.
+- 세션 등록 시 같은 프로젝트의 다른 바인딩 중 전사문이 사라지고 작업이 없거나 종료된 것만 정리한다. 잠금이 사용 중이면 건너뛴다. 포인터를 게시하면 `.continue`에서 같은 프로젝트의 유효한 이전 세션 포인터만 정리하고 형식이 잘못된 파일과 현재 세션 파일, `latest.json`을 남긴다.
+- 워커 시작 시 `state/worker-starts`의 숫자 파일명 기준 최신 JSON 20개를 남긴다. 손상된 큐를 백업하면 `state/queue-corruption`에 방금 보존한 파일과 수정 시각 기준 최신 백업을 합쳐 최대 20개를 남긴다. 이 정리는 가능한 범위에서만 수행하며 날짜나 경과 시간에 따른 삭제는 없다.
+- 훅 설치가 성공하면 `state/config-backups` 바로 아래에서 설치 프로그램의 이름 형식에 맞는 백업 폴더만 이름순으로 최신 20개까지 남긴다. 오래됐다는 이유만으로 삭제하지 않는다.
+- 잠금 파일, 내보내기 승인 정책, 요약 결과 표시 파일과 요약 초안은 작은 기록으로 계속 보관한다. `status`로 각 개수와 전체 사용량을 확인할 수 있다. `--project`를 지정하면 해당 프로젝트의 체크포인트 개수, 용량, 최신 경로도 표시한다. `--state`로 조회할 상태 디렉터리를 지정할 수 있다.
 - 전사문 수집이 불완전해도 워커는 수정 시각(나노초)이나 파일 크기가 바뀔 때까지 다시 저장하지 않는다. 즉시 재시도하려면 `continuity.py save`를 실행한다.
 - 프로젝트별 `pruning.log`는 64 KiB를 넘기기 전에 새로 시작한다. `git-status.txt`는 잘림 표시를 포함해 최대 256 KiB다.
 
@@ -67,7 +78,7 @@ python continuity.py latest --project <프로젝트 경로>
 
 ## 검증 상태
 
-- `python3 -m unittest test_recovery test_continuity`: Linux에서 135개 실행, 132개 통과, 3개 스킵(`pwsh` 필요 테스트 등). 임시 디렉터리는 Git 작업 트리 밖에 있어야 한다.
+- `python3 -m unittest test_recovery test_continuity`: Linux에서 154개 실행, 151개 통과, 3개 스킵(`pwsh` 필요 테스트 등). 임시 디렉터리는 Git 작업 트리 밖에 있어야 한다.
 - 깨끗한 임시 홈에서 훅 설치 → SessionStart/Stop 훅 → 체크포인트 저장 → 새 세션 복구 안내까지 실제 흐름을 확인했다(2026-12-15).
 - Linux에서 실제 Codex 클라이언트(codex-cli 0.177.3)가 훅을 실행하는 것을 확인했다(2026-12-15): Stop 훅이 체크포인트를 만들고, 다음 새 세션 SessionStart 훅이 이전 체크포인트 경로를 컨텍스트에 주입했다. 단, Codex 훅 신뢰 승인이 필요하다. 신뢰 승인 전에는 비대화형 `codex exec`에서 훅이 조용히 실행되지 않았다. 대화형 세션의 `/hooks`에서 검토·승인하라.
 - 훅·예약 작업 신규 설치 경로는 깨끗한 Windows 환경에서 아직 검증되지 않았다.
@@ -116,6 +127,9 @@ PowerShell-only features (scheduled-task quota poller) are not included in this 
 ```sh
 python recovery.py --project <project path> --transcript <transcript path>
 python recovery.py --list
+# Read-only inventory of state and project checkpoints
+python continuity.py status
+python continuity.py status --project <project path> --state <state path>
 python continuity.py save --project <project path> --transcript <transcript path>
 python continuity.py latest --project <project path>
 ```
@@ -124,10 +138,16 @@ python continuity.py latest --project <project path>
 
 - Checkpoints never expire by age or date. Pruning runs only after a new checkpoint is saved for that project. Reads and saves in other projects leave dormant buckets untouched, so their latest checkpoints survive indefinitely.
 - Each project keeps its newest **20** checkpoints by default. Set `CONTINUE_KEEP_CHECKPOINTS` to a positive integer to change the count. Zero, negative and non-integer values disable pruning.
-- Older checkpoints are removed unless protected. The new checkpoint, the bucket’s `latest.json` target, all targets of `state/bindings/*.json` and `state/pending/*.json` and any tail holders needed by retained checkpoints are always protected. Markers in `state/summary-results/*.json` also protect the referenced checkpoints and folders containing drafts. These exceptions can bring the total above the limit.
+- The new checkpoint, the bucket’s `latest.json` target and any transcript tail holders needed by retained checkpoints are always protected. Protected checkpoints can raise the total above the limit.
+- Jobs in `state/pending` with a terminal result (`draft_created`, `draft_reused_same_export`, `already_attempted` or `legacy_success_unverifiable`) remain as audit records until the next checkpoint for the same binding replaces the job file. In the meantime, the worker skips these jobs and they no longer protect their checkpoints. Missing, unknown and other results such as `export_reapproval_required` keep the checkpoint protected and eligible for retry.
+- A binding protects its checkpoint when the corresponding job is absent or points to the same or an older checkpoint. For different targets, pruning compares `created_ns` in both `metadata.json` files and skips the run if either value is missing or invalid. A `summary-results` marker protects the folder containing its draft. Its source checkpoint reference is for audit only.
+- Registration cleans up other bindings in the same project only when the transcript is missing and the job is absent or terminal. Busy bindings are skipped. Pointer publication removes only valid superseded session pointers for that project from `.continue`, keeping malformed records, the current session file and `latest.json`.
+- On startup the worker keeps the newest 20 numeric JSON files in `state/worker-starts` by filename. After a queue backup, `state/queue-corruption` keeps up to 20 backups, including the just-preserved file and the newest others by modification time. Cleanup is best-effort. No files are deleted based on age or date.
+- After a successful hook install, the installer keeps the newest 20 matching backup folders by name directly under `state/config-backups`. Backups never expire by age.
+- Lock files, export policies, summary result markers and draft artifacts are intentionally retained as small records. `status` shows their counts and total state usage. Add `--project` for the project's checkpoint count, bytes and latest path. Use `--state` to inspect a specific state directory.
 - When the transcript tail matches the previous latest checkpoint by SHA-256, `metadata.json` records the folder holding the original in `transcript_tail_dedup_from`. The new folder omits `transcript-tail.jsonl`.
 - After an incomplete transcript capture, the worker now waits for the transcript’s modification time in nanoseconds or byte size to change before saving again. Run `continuity.py save` to force an immediate retry.
-- Each bucket’s `pruning.log` records checkpoint IDs and counts and starts over before exceeding 64 KiB. Pruning skips that save if a binding file is unreadable or invalid, or if any summary lock is unavailable. Pruning warnings appear in both `metadata.json` and `latest.json`. `git-status.txt` is capped at 256 KiB including a truncation marker when needed.
+- Each bucket’s `pruning.log` records checkpoint IDs and counts and starts over before exceeding 64 KiB. Pruning skips that save if protection state is unreadable or invalid, or if any summary lock is unavailable. Pruning warnings appear in both `metadata.json` and `latest.json`. `git-status.txt` is capped at 256 KiB including a truncation marker when needed.
 
 ## Privacy and security
 
@@ -140,7 +160,7 @@ python continuity.py latest --project <project path>
 
 ## Verification status
 
-- `python3 -m unittest test_recovery test_continuity`: 135 tests on Linux, 132 passed, 3 skipped (including `pwsh`-only tests). The temporary directory must be outside Git worktrees.
+- `python3 -m unittest test_recovery test_continuity`: 154 tests on Linux, 151 passed, 3 skipped (including `pwsh`-only tests). The temporary directory must be outside Git worktrees.
 - Verified end to end in a clean temporary home: hook install, SessionStart/Stop hooks, checkpoint save, and previous-checkpoint surfacing in a new session (2026-12-15).
 - Verified on Linux with the real Codex client (codex-cli 0.177.3, 2026-12-15): the Stop hook created a checkpoint and the next session's SessionStart hook injected the previous checkpoint path into context. Codex hook trust approval is required; before approval, hooks silently did not run under non-interactive `codex exec`. Review and approve them via `/hooks` in an interactive session.
 - Fresh hook/scheduled-task installation on a clean Windows machine is not yet verified.

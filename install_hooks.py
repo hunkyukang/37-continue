@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import uuid
@@ -84,13 +85,35 @@ def install(path, events, provider, backup_root):
     return True
 
 
-if __name__ == "__main__":
+def trim_config_backups(directory):
+    """Keep the newest 20 installer backup directories by name."""
+    try:
+        directory = recovery.unlinked(Path(directory).absolute())
+        backups = sorted((path for path in directory.iterdir()
+                          if recovery.TIMESTAMP_NAME.fullmatch(path.name)
+                          and not path.is_symlink() and path.is_dir()
+                          and path.resolve() == path), key=lambda path: path.name)
+    except (OSError, ValueError, RuntimeError):
+        return
+    for path in backups[:-20]:
+        try:
+            shutil.rmtree(recovery.unlinked(path))
+        except (OSError, ValueError):
+            continue
+
+
+def main():
     backup = recovery.state_path() / "config-backups" / (
         datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:8])
     install(Path.home() / ".codex/hooks.json", ("SessionStart", "Stop", "PreCompact"),
             "openai", backup)
     install(Path.home() / ".claude/settings.json", ("SessionStart", "Stop", "StopFailure", "PreCompact"),
             "unknown", backup)
+    trim_config_backups(backup.parent)
     print("Hook definitions written; no clients restarted. "
           "Codex trust approval and actual hook execution are NOT verified. "
           "Review with /hooks; a past SessionStart event is not replayed by this installer.")
+
+
+if __name__ == "__main__":
+    main()

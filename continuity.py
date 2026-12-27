@@ -1,9 +1,11 @@
 """Save bound sessions; never resume, kill, or keep the machine awake."""
 import argparse
+from contextlib import suppress
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -63,6 +65,58 @@ def checked_binding(path, state):
     return recovery.unlinked(path)
 
 
+def regular_files(directory, pattern):
+    with suppress(OSError, ValueError):
+        for path in checked_directory(directory).iterdir():
+            if re.fullmatch(pattern, path.name):
+                with suppress(OSError, ValueError):
+                    info = recovery.unlinked(path).lstat()
+                    if stat.S_ISREG(info.st_mode):
+                        yield path, info
+
+
+def trim_history(directory, pattern, newest, preserve=None):
+    entries = [(path == preserve, newest(path, info), path)
+               for path, info in regular_files(directory, pattern)]
+    for _, _, path in sorted(entries, reverse=True)[20:]:
+        with suppress(OSError, ValueError):
+            recovery.unlinked(path).unlink()
+
+
+def missing_or_terminal(pending):
+    try:
+        info = recovery.unlinked(pending).lstat()
+    except FileNotFoundError:
+        return True
+    return stat.S_ISREG(info.st_mode) and read(pending).get("result") in recovery.TERMINAL_RESULTS
+
+
+def cleanup_bindings(state, project, current):
+    for path, _ in regular_files(state / "bindings", r".+\.json"):
+        if path == current:
+            continue
+        with suppress(OSError, ValueError, KeyError, TypeError, RecursionError):
+            if read(path).get("project") != str(project):
+                continue
+            with lock(state / "locks" / (path.stem + ".lock"), timeout=0):
+                binding = read(checked_binding(path, state))
+                if binding["project"] != str(project) or not all(
+                    isinstance(binding.get(field), str) and binding[field]
+                    for field in ("session", "provider", "transcript")
+                ):
+                    continue
+                if "checkpoint" in binding:
+                    if recovery.unlinked(binding["checkpoint"]).parent != state / project_key(project):
+                        continue
+                elif "saved_signature" in binding:
+                    continue
+                try:
+                    recovery.unlinked(binding["transcript"]).stat()
+                except FileNotFoundError:
+                    if missing_or_terminal(state / "pending" / path.name):
+                        checked_binding(path, state).unlink()
+
+
 def register(project, transcript, session, provider, state=None, lock_timeout=0):
     project, transcript, info = validate(project, transcript, session)
     state = recovery.state_path(state, project)
@@ -77,12 +131,17 @@ def register(project, transcript, session, provider, state=None, lock_timeout=0)
                 if field in old:
                     binding[field] = old[field]
         write(checked_binding(path, state), binding)
+    cleanup_bindings(state, project, path)
     return path
 
 
 def latest(project, state=None):
     project = Path(project).resolve(strict=True)
     state = recovery.state_path(state, project)
+    return _read_latest(project, state)
+
+
+def _read_latest(project, state):
     pointer = state / project_key(project) / "latest.json"
     if not recovery.unlinked(pointer).exists():
         return None
@@ -91,6 +150,97 @@ def latest(project, state=None):
     if os.path.normcase(data["project"]) != os.path.normcase(str(project)):
         raise ValueError("Invalid checkpoint pointer")
     return folder
+
+
+def is_link(info):
+    # Include Windows junctions on Python versions without Path.is_junction().
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def state_entries(state):
+    """Walk real directories only. Report links at their own size."""
+    stack = [state]
+    while stack:
+        path = stack.pop()
+        with suppress(OSError):
+            info = path.lstat()
+            linked = is_link(info)
+            directory = not linked and stat.S_ISDIR(info.st_mode)
+            regular = not linked and stat.S_ISREG(info.st_mode)
+            yield path, directory, regular, 0 if directory else info.st_size
+            if directory:
+                stack.extend(path.iterdir())
+
+
+def status(state=None, project=None):
+    """Return a read-only inventory, including damaged records where possible."""
+    state = Path(state or recovery.default_state()).absolute()
+    # Resolving a linked state root would make the walk enter its target.
+    try:
+        linked = is_link(state.lstat())
+    except OSError:
+        linked = False
+    if not linked:
+        state = state.resolve()
+    records = {"bindings": ".json", "pending": ".json", "policies": ".json",
+               "summary-results": ".json", "worker-starts": ".json",
+               "queue-corruption": ".bin", "locks": ".lock"}
+    report = dict(state=str(state), keep_checkpoints=recovery.checkpoint_retention() or "disabled",
+                  total_bytes=0, checkpoints=0, checkpoint_bytes=0, pending_terminal=0,
+                  config_backups=0, summary_artifacts=0)
+    report.update({name.replace("-", "_"): 0 for name in records})
+    selected = None
+    if project is not None:
+        selected = project_key(project)
+        report.update(project_checkpoints=0, project_checkpoint_bytes=0, latest=None)
+
+    for path, directory, regular, size in state_entries(state):
+        report["total_bytes"] += size
+        parts = path.relative_to(state).parts
+        if len(parts) < 2:
+            continue
+        bucket, name = parts[:2]
+        if len(parts) == 2:
+            if directory and bucket == "config-backups":
+                report["config_backups"] += 1
+            if regular and bucket in records and name.endswith(records[bucket]):
+                report[bucket.replace("-", "_")] += 1
+                if bucket == "pending":
+                    with suppress(OSError, ValueError, TypeError, RecursionError):
+                        if read(path).get("result") in recovery.TERMINAL_RESULTS:
+                            report["pending_terminal"] += 1
+            if regular and bucket == selected and name == "latest.json":
+                with suppress(OSError, ValueError, KeyError, TypeError, RecursionError, RuntimeError):
+                    folder = _read_latest(Path(project).resolve(strict=True), state)
+                    if folder is not None:
+                        report["latest"] = str(folder)
+        if not re.fullmatch(r"[0-9a-fA-F]{16}", bucket):
+            continue
+        if len(parts) == 2 and directory and name.startswith(("summary-", "legacy-summary-")):
+            report["summary_artifacts"] += 1
+        if not recovery.TIMESTAMP_NAME.fullmatch(name):
+            continue
+        if len(parts) == 2 and not directory:
+            continue
+        report["checkpoints"] += int(len(parts) == 2)
+        report["checkpoint_bytes"] += size
+        if bucket == selected:
+            report["project_checkpoints"] += int(len(parts) == 2)
+            report["project_checkpoint_bytes"] += size
+    return report
+
+
+def _is_session_pointer(record, project):
+    if set(record) != {"project", "session", "checkpoint"} or record["project"] != str(project):
+        return False
+    if not isinstance(record["session"], str) or not record["session"]:
+        return False
+    if not isinstance(record["checkpoint"], str) or "\0" in record["checkpoint"]:
+        return False
+    folder = Path(record["checkpoint"])
+    return (folder.is_absolute() and recovery.TIMESTAMP_NAME.fullmatch(folder.name) is not None
+            and re.fullmatch(r"[0-9a-fA-F]{16}", folder.parent.name) is not None)
 
 
 def publish_pointer(project, folder, session):
@@ -103,7 +253,8 @@ def publish_pointer(project, folder, session):
     if proc.returncode == 0 and proc.stdout.strip():
         raise ValueError(".continue already contains tracked files")
     recovery.private_mkdir(target)
-    for name in (".gitignore", "latest.json", key(session) + ".json"):
+    current = target / (key(session) + ".json")
+    for name in (".gitignore", "latest.json", current.name):
         if (target / name).is_symlink():
             raise ValueError("Unsafe pointer link")
     ignore = target / ".gitignore"
@@ -115,8 +266,12 @@ def publish_pointer(project, folder, session):
             raise ValueError("Preserving foreign .continue pointer")
     recovery.atomic_write(target / ".gitignore", "*\n")
     data = {"project": str(project), "session": session, "checkpoint": str(folder)}
-    write(target / (key(session) + ".json"), data)
+    write(current, data)
     write(target / "latest.json", data)
+    for path, _ in regular_files(target, r"[0-9a-fA-F]{24}\.json"):
+        with suppress(OSError, ValueError, RecursionError):
+            if path != current and _is_session_pointer(read(path), project):
+                recovery.unlinked(path).unlink()
 
 
 def last_good_summary(project, state=None):
@@ -181,10 +336,15 @@ def preserve_corrupt_queue(pending, state):
         raise ValueError("Unsafe queue backup directory")
     recovery.private_mkdir(directory)
     backup = directory / (pending.stem + "-" + hashlib.sha256(content).hexdigest() + ".bin")
-    if backup.exists():
-        if backup.is_symlink() or backup.read_bytes() != content:
+    if recovery.unlinked(backup).exists():
+        if not backup.is_file() or backup.read_bytes() != content:
             raise ValueError("Queue backup content conflict")
-        return
+    else:
+        write_backup(backup, content)
+    trim_history(directory, r".+-[0-9a-f]{64}\.bin", lambda path, info: info.st_mtime_ns, backup)
+
+
+def write_backup(backup, content):
     temporary = backup.with_name(backup.name + "." + str(os.getpid()) + "-" + str(time.time_ns()) + ".tmp")
     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
@@ -469,7 +629,10 @@ def cycle(state=None):
             continue
         try:
             with lock(state / "locks" / ("summary-" + job.stem + ".lock")):
-                checkpoint_before = read(job)["checkpoint"]
+                task = read(job)
+                if task.get("result") in recovery.TERMINAL_RESULTS:
+                    continue
+                checkpoint_before = task["checkpoint"]
                 result = process_summary(job, state)
                 # Keep jobs for audit; no deletion and no automatic retry storm.
                 if result not in ("not_approved", "provider_not_independent_or_unknown"):
@@ -486,7 +649,7 @@ def cycle(state=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("hook", "register", "save", "latest", "watch", "approve-export", "summarize"))
+    parser.add_argument("action", choices=("hook", "register", "save", "latest", "status", "watch", "approve-export", "summarize"))
     parser.add_argument("--project", type=Path)
     parser.add_argument("--transcript", type=Path)
     parser.add_argument("--session")
@@ -498,6 +661,10 @@ def main():
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--interval", type=int, default=60)
     args = parser.parse_args()
+    if args.action == "status":
+        for field, value in status(args.state, args.project).items():
+            print(f"{field.replace('_', ' ')}: {value if value is not None else 'none'}")
+        return
     state = root(args.state)
     if args.action == "hook":
         hook(json.load(sys.stdin), args.provider, state)
@@ -525,8 +692,11 @@ def main():
             print(save(binding, state, force=True))
     else:
         with lock(state / "locks" / "worker.lock"):
-            write(state / "worker-starts" / (str(time.time_ns()) + ".json"),
-                  {"time": time.time(), "pid": os.getpid(), "parent_pid": os.getppid()})
+            with suppress(OSError, ValueError):
+                starts = checked_directory(state / "worker-starts")
+                write(recovery.unlinked(starts / (str(time.time_ns()) + ".json")),
+                      {"time": time.time(), "pid": os.getpid(), "parent_pid": os.getppid()})
+                trim_history(starts, r"[0-9]+\.json", lambda path, info: int(path.stem))
             while True:
                 cycle(state)
                 if args.once:

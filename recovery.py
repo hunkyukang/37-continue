@@ -294,6 +294,8 @@ def checked_checkpoint(path, bucket):
 
 MAX_GIT_BYTES = 256 * 1024
 MAX_LOG_BYTES = 64 * 1024
+TERMINAL_RESULTS = frozenset(("draft_created", "draft_reused_same_export",
+                              "already_attempted", "legacy_success_unverifiable"))
 
 
 def matching_tail(bucket, tail):
@@ -323,12 +325,34 @@ def _state_files(directory, pattern):
             yield entry
 
 
-def prune_checkpoints(folder, warnings):
+def _retention_target(value, state):
+    target = Path(value)
+    if target.parent.parent != state or ".." in target.parts or "\0" in str(target):
+        raise ValueError("Invalid checkpoint reference")
+    return target
+
+
+TIMESTAMP_NAME = re.compile(r"[0-9]{8}T[0-9]{6}-[0-9a-fA-F]{8}")
+
+
+def checkpoint_retention():
     try:
         keep = int(os.environ.get("CONTINUE_KEEP_CHECKPOINTS", "20"))
     except ValueError:
-        return
-    if keep <= 0:
+        return None
+    return keep if keep > 0 else None
+
+
+def _checkpoint_created_ns(folder):
+    created = _read_checkpoint_metadata(folder / "metadata.json")["created_ns"]
+    if type(created) is not int:
+        raise ValueError("Invalid checkpoint creation time")
+    return created
+
+
+def prune_checkpoints(folder, warnings):
+    keep = checkpoint_retention()
+    if keep is None:
         return
 
     bucket = folder.parent
@@ -348,8 +372,15 @@ def prune_checkpoints(folder, warnings):
             except OSError:
                 summary_lock_unavailable = True
                 raise
+        pending = {}
         for job in _state_files(state / "pending", "*.json"):
-            protected.add(Path(_read_checkpoint_metadata(job)["checkpoint"]))
+            task = _read_checkpoint_metadata(job)
+            target = _retention_target(task["checkpoint"], state)
+            pending[job.stem] = target
+            if not isinstance(task.get("result", ""), str):
+                raise ValueError("Invalid pending result")
+            if task.get("result") not in TERMINAL_RESULTS:
+                protected.add(target)
         # A save publishes the binding before it queues the summary job.
         for path in _state_files(state / "bindings", "*.json"):
             binding = _read_checkpoint_metadata(path)
@@ -361,20 +392,21 @@ def prune_checkpoints(folder, warnings):
                 ):
                     raise ValueError("Invalid unsaved binding")
                 continue
-            target = Path(binding["checkpoint"])
-            if target.parent.parent != state or ".." in target.parts or "\0" in str(target):
-                raise ValueError("Invalid binding checkpoint")
-            protected.add(target)
+            target = _retention_target(binding["checkpoint"], state)
+            queued = pending.get(path.stem)
+            if (queued is None or queued == target
+                    or _checkpoint_created_ns(target) > _checkpoint_created_ns(queued)):
+                protected.add(target)
         for marker in _state_files(state / "summary-results", "*.json"):
             result = _read_checkpoint_metadata(marker)
             if "checkpoint" in result:
-                protected.add(Path(result["checkpoint"]))
+                _retention_target(result["checkpoint"], state)  # Audit reference only.
             if "draft" in result:
-                protected.add(Path(result["draft"]).parent)
+                protected.add(_retention_target(Path(result["draft"]).parent, state))
 
         candidates = []
         for child in bucket.iterdir():
-            if not re.fullmatch(r"[0-9]{8}T[0-9]{6}-[0-9a-fA-F]{8}", child.name):
+            if not TIMESTAMP_NAME.fullmatch(child.name):
                 continue
             if child.is_symlink() or not child.is_dir():
                 continue
