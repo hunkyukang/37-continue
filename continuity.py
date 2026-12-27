@@ -246,8 +246,8 @@ def _is_session_pointer(record, project):
 def publish_pointer(project, folder, session):
     # Never overwrite a project SESSION.md or follow a pre-existing junction.
     project = Path(project).resolve(strict=True)
-    target = project / ".continue"
-    if target.resolve() != target or (target.exists() and not target.is_dir()):
+    target = recovery.unlinked(project / ".continue")
+    if target.exists() and not target.is_dir():
         raise ValueError("Unsafe .continue directory")
     proc = recovery.run_git(project, "ls-files", "--", ".continue")
     if proc.returncode == 0 and proc.stdout.strip():
@@ -313,8 +313,7 @@ def remember_summary(project, folder, digest, state):
     content_hash = hashlib.sha256(content).hexdigest()
     bucket = root(state) / project_key(project)
     artifact_folder = bucket / ("summary-" + digest if digest is not None else "legacy-summary-" + content_hash)
-    if artifact_folder.resolve() != artifact_folder:
-        raise ValueError("Unsafe summary artifact directory")
+    artifact_folder = recovery.unlinked(artifact_folder)
     artifact = artifact_folder / "SESSION.ai-draft.md"
     with lock(root(state) / "locks" / ("artifact-" + key(str(artifact)) + ".lock"), timeout=10):
         recovery.private_mkdir(artifact_folder)
@@ -331,9 +330,7 @@ def remember_summary(project, folder, digest, state):
 
 def preserve_corrupt_queue(pending, state):
     content = pending.read_bytes()
-    directory = state / "queue-corruption"
-    if directory.resolve() != directory:
-        raise ValueError("Unsafe queue backup directory")
+    directory = recovery.unlinked(state / "queue-corruption")
     recovery.private_mkdir(directory)
     backup = directory / (pending.stem + "-" + hashlib.sha256(content).hexdigest() + ".bin")
     if recovery.unlinked(backup).exists():

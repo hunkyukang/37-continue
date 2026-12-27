@@ -89,10 +89,17 @@ def trim_config_backups(directory):
     """Keep the newest 20 installer backup directories by name."""
     try:
         directory = recovery.unlinked(Path(directory).absolute())
-        backups = sorted((path for path in directory.iterdir()
-                          if recovery.TIMESTAMP_NAME.fullmatch(path.name)
-                          and not path.is_symlink() and path.is_dir()
-                          and path.resolve() == path), key=lambda path: path.name)
+        backups = []
+        for path in directory.iterdir():
+            if not recovery.TIMESTAMP_NAME.fullmatch(path.name):
+                continue
+            try:
+                path = recovery.unlinked(path)
+                if path.is_dir():
+                    backups.append(path)
+            except (OSError, ValueError):
+                continue
+        backups.sort(key=lambda path: path.name)
     except (OSError, ValueError, RuntimeError):
         return
     for path in backups[:-20]:

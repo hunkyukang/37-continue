@@ -15,7 +15,7 @@ class RecoveryTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         self.project = self.root / "project with spaces 한글"
         self.project.mkdir()
         self.state = self.root / "local-state"
@@ -26,6 +26,34 @@ class RecoveryTests(unittest.TestCase):
         path = self.root / "rollout.jsonl"
         path.write_text(json.dumps({"type": "session_meta", "payload": {"cwd": str(project or self.project), "id": "test"}}) + '\n{"partial":', encoding="utf-8")
         return path
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows 8.3 names")
+    def test_unlinked_expands_short_path_with_missing_tail(self):
+        import ctypes
+        from ctypes import wintypes
+
+        shorten = ctypes.WinDLL("kernel32").GetShortPathNameW
+        shorten.argtypes = (wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD)
+        shorten.restype = wintypes.DWORD
+        buffer = ctypes.create_unicode_buffer(32768)
+        length = shorten(str(self.project), buffer, len(buffer))
+        if not 0 < length < len(buffer) or Path(buffer.value) == self.project:
+            self.skipTest("No distinct 8.3 path available")
+        short = Path(buffer.value)
+        self.assertEqual(recovery.unlinked(short), self.project)
+        tail = Path("missing") / "new.json"
+        self.assertEqual(recovery.unlinked(short / tail), self.project / tail)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows junctions")
+    def test_unlinked_rejects_junction_and_redirected_descendants(self):
+        (self.root / "target").mkdir()
+        subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", "alias", "target"],
+                       cwd=self.root, check=True, capture_output=True)
+        alias = self.root / "alias"
+        (self.root / "target" / "child").mkdir()
+        for path in (alias, alias / "child", alias / "child" / "missing"):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                recovery.unlinked(path)
 
     def test_private_mkdir_concurrent_nested_creation(self):
         target = self.state / "nested"

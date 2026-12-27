@@ -19,7 +19,7 @@ class ContinuityTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.base = Path(self.tmp.name)
+        self.base = Path(self.tmp.name).resolve()
         self.project = self.base / "project 한글 space"
         self.project.mkdir()
         self.state = self.base / "state"

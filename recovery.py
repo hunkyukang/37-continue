@@ -210,10 +210,45 @@ def atomic_write(path, text):
     atomic_write_bytes(path, text.encode("utf-8"))
 
 
+def _windows_long_path(path):
+    """Expand 8.3 names without resolving links, even before file creation."""
+    import ctypes
+    from ctypes import wintypes
+
+    ancestor = path
+    while True:
+        try:
+            info = ancestor.lstat()
+            break
+        except FileNotFoundError:
+            if ancestor == ancestor.parent:
+                return path
+            ancestor = ancestor.parent
+    if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError("Unsafe linked path")
+
+    # A failed expansion must leave the original strict comparison in place.
+    try:
+        expand = ctypes.windll.kernel32["GetLongPathNameW"]
+        expand.argtypes = (wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD)
+        expand.restype = wintypes.DWORD
+        buffer = ctypes.create_unicode_buffer(32768)
+        length = expand(str(ancestor), buffer, len(buffer))
+    except (AttributeError, OSError):
+        return path
+    if not 0 < length < len(buffer):
+        return path
+    return Path(buffer.value) / path.relative_to(ancestor)
+
+
 def unlinked(path):
     """Require a canonical absolute path, including all existing ancestors."""
     path = Path(path)
     try:
+        if os.name == "nt":
+            if not path.is_absolute() or ".." in path.parts:
+                raise ValueError("Unsafe linked path")
+            path = _windows_long_path(path)
         if path.is_symlink() or path.resolve() != path:
             raise ValueError("Unsafe linked path")
     except RuntimeError as exc:
