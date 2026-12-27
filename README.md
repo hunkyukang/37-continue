@@ -47,6 +47,15 @@ python continuity.py latest --project <프로젝트 경로>
 
 훅 설치는 `install_hooks.py`가 담당한다. 기존 훅 설정을 덮어쓰지 않고 병합하며, 변경 전 백업을 남긴다. 신규 훅은 다음 새 세션부터 적용된다.
 
+## 체크포인트 보관 정책
+
+- 날짜나 경과 시간으로 삭제하지 않는다. 해당 프로젝트에 새 체크포인트를 저장할 때만 정리한다. 조회하거나 다른 프로젝트를 저장해도 휴면 프로젝트의 최신 체크포인트는 계속 남는다.
+- 프로젝트별로 최신 20개를 유지한다. 환경 변수 `CONTINUE_KEEP_CHECKPOINTS`에 양의 정수를 지정하면 개수를 바꿀 수 있다. 0, 음수, 정수가 아닌 값을 지정하면 정리를 중단한다.
+- 새 체크포인트, 프로젝트 상태 폴더의 `latest.json`, `state/bindings/*.json`, `state/pending/*.json`이 가리키는 체크포인트, 보관 중인 전사문 사본의 원본은 개수와 관계없이 보호한다. 직전 체크포인트와 전사문 끝부분이 같으면 파일을 다시 복사하지 않고 `metadata.json`의 `transcript_tail_dedup_from`에 원본 폴더를 기록한다.
+- `summary-results/*.json`이 가리키는 체크포인트와 초안의 상위 폴더도 보호한다. 바인딩 파일을 읽을 수 없거나 형식이 잘못된 경우 또는 요약 잠금을 얻을 수 없는 경우 이번 정리를 건너뛴다. 정리 경고는 `metadata.json`과 `latest.json`에 기록한다.
+- 전사문 수집이 불완전해도 워커는 수정 시각(나노초)이나 파일 크기가 바뀔 때까지 다시 저장하지 않는다. 즉시 재시도하려면 `continuity.py save`를 실행한다.
+- 프로젝트별 `pruning.log`는 64 KiB를 넘기기 전에 새로 시작한다. `git-status.txt`는 잘림 표시를 포함해 최대 256 KiB다.
+
 ## 개인정보와 보안
 
 - 체크포인트와 인수인계 파일에는 프로젝트 절대 경로와 전사문 일부가 들어갈 수 있다. 로컬 상태 디렉터리에만 저장되며, 이 저장소로 올라가지 않는다.
@@ -58,7 +67,7 @@ python continuity.py latest --project <프로젝트 경로>
 
 ## 검증 상태
 
-- `python3 -m unittest test_recovery test_continuity`: Linux에서 117개 실행, 114개 통과, 3개 스킵(`pwsh` 필요 테스트 등). 임시 디렉터리는 Git 작업 트리 밖에 있어야 한다.
+- `python3 -m unittest test_recovery test_continuity`: Linux에서 135개 실행, 132개 통과, 3개 스킵(`pwsh` 필요 테스트 등). 임시 디렉터리는 Git 작업 트리 밖에 있어야 한다.
 - 깨끗한 임시 홈에서 훅 설치 → SessionStart/Stop 훅 → 체크포인트 저장 → 새 세션 복구 안내까지 실제 흐름을 확인했다(2026-12-15).
 - Linux에서 실제 Codex 클라이언트(codex-cli 0.177.3)가 훅을 실행하는 것을 확인했다(2026-12-15): Stop 훅이 체크포인트를 만들고, 다음 새 세션 SessionStart 훅이 이전 체크포인트 경로를 컨텍스트에 주입했다. 단, Codex 훅 신뢰 승인이 필요하다. 신뢰 승인 전에는 비대화형 `codex exec`에서 훅이 조용히 실행되지 않았다. 대화형 세션의 `/hooks`에서 검토·승인하라.
 - 훅·예약 작업 신규 설치 경로는 깨끗한 Windows 환경에서 아직 검증되지 않았다.
@@ -111,6 +120,15 @@ python continuity.py save --project <project path> --transcript <transcript path
 python continuity.py latest --project <project path>
 ```
 
+## Checkpoint retention
+
+- Checkpoints never expire by age or date. Pruning runs only after a new checkpoint is saved for that project. Reads and saves in other projects leave dormant buckets untouched, so their latest checkpoints survive indefinitely.
+- Each project keeps its newest **20** checkpoints by default. Set `CONTINUE_KEEP_CHECKPOINTS` to a positive integer to change the count. Zero, negative and non-integer values disable pruning.
+- Older checkpoints are removed unless protected. The new checkpoint, the bucket’s `latest.json` target, all targets of `state/bindings/*.json` and `state/pending/*.json` and any tail holders needed by retained checkpoints are always protected. Markers in `state/summary-results/*.json` also protect the referenced checkpoints and folders containing drafts. These exceptions can bring the total above the limit.
+- When the transcript tail matches the previous latest checkpoint by SHA-256, `metadata.json` records the folder holding the original in `transcript_tail_dedup_from`. The new folder omits `transcript-tail.jsonl`.
+- After an incomplete transcript capture, the worker now waits for the transcript’s modification time in nanoseconds or byte size to change before saving again. Run `continuity.py save` to force an immediate retry.
+- Each bucket’s `pruning.log` records checkpoint IDs and counts and starts over before exceeding 64 KiB. Pruning skips that save if a binding file is unreadable or invalid, or if any summary lock is unavailable. Pruning warnings appear in both `metadata.json` and `latest.json`. `git-status.txt` is capped at 256 KiB including a truncation marker when needed.
+
 ## Privacy and security
 
 - Checkpoints may contain absolute project paths and transcript excerpts. They stay in the local state directory and are never committed here.
@@ -122,7 +140,7 @@ python continuity.py latest --project <project path>
 
 ## Verification status
 
-- `python3 -m unittest test_recovery test_continuity`: 117 tests on Linux, 114 passed, 3 skipped (including `pwsh`-only tests). The temporary directory must be outside Git worktrees.
+- `python3 -m unittest test_recovery test_continuity`: 135 tests on Linux, 132 passed, 3 skipped (including `pwsh`-only tests). The temporary directory must be outside Git worktrees.
 - Verified end to end in a clean temporary home: hook install, SessionStart/Stop hooks, checkpoint save, and previous-checkpoint surfacing in a new session (2026-12-15).
 - Verified on Linux with the real Codex client (codex-cli 0.177.3, 2026-12-15): the Stop hook created a checkpoint and the next session's SessionStart hook injected the previous checkpoint path into context. Codex hook trust approval is required; before approval, hooks silently did not run under non-interactive `codex exec`. Review and approve them via `/hooks` in an interactive session.
 - Fresh hook/scheduled-task installation on a clean Windows machine is not yet verified.

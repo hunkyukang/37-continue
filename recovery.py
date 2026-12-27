@@ -1,16 +1,21 @@
 """Local-first recovery. No model or network is required to save a checkpoint."""
 import argparse
 from collections import deque
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 
 
@@ -241,15 +246,226 @@ def state_path(state=None, project=None):
     return state
 
 
-def checkpoint(project, transcript=None, state=None, expected_session=None):
+@contextmanager
+def lock(path, timeout=0):
+    path = unlinked(Path(path).absolute())
+    private_mkdir(path.parent)
+
+    def open_lock(name, flags):
+        return os.open(name, flags | getattr(os, "O_NOFOLLOW", 0), 0o600)
+
+    with open(path, "a+b", opener=open_lock) as stream:
+        if os.fstat(stream.fileno()).st_size == 0:
+            stream.write(b"0")
+            stream.flush()
+        deadline = time.monotonic() + timeout
+        while True:
+            stream.seek(0)
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as error:
+                if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(min(.05, max(0, deadline - time.monotonic())))
+        try:
+            yield
+        finally:
+            stream.seek(0)
+            if os.name == "nt":
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(stream, fcntl.LOCK_UN)
+
+
+def checked_checkpoint(path, bucket):
+    folder = unlinked(path)
+    if folder.parent != bucket or not unlinked(folder / "SESSION.md").is_file():
+        raise ValueError("Invalid or incomplete checkpoint")
+    for name in ("metadata.json", "SESSION.ai-draft.md", "handoff-input.json"):
+        unlinked(folder / name)
+    return folder
+
+
+MAX_GIT_BYTES = 256 * 1024
+MAX_LOG_BYTES = 64 * 1024
+
+
+def matching_tail(bucket, tail):
+    try:
+        pointer = _read_checkpoint_metadata(bucket / "latest.json")
+        previous = checked_checkpoint(pointer["checkpoint"], bucket)
+        data = _read_checkpoint_metadata(previous / "metadata.json")
+        holder = checked_checkpoint(data.get("transcript_tail_dedup_from", previous), bucket)
+        source = unlinked(holder / "transcript-tail.jsonl")
+        content = tail.encode("utf-8")
+        if source.is_file() and source.stat().st_size == len(content):
+            if hashlib.sha256(source.read_bytes()).digest() == hashlib.sha256(content).digest():
+                return holder
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        pass  # A missing or damaged previous checkpoint needs a fresh copy.
+
+
+def _state_files(directory, pattern):
+    try:
+        entries = list(unlinked(directory).iterdir())
+    except FileNotFoundError:
+        return
+    for entry in entries:
+        if entry.match(pattern):
+            if not unlinked(entry).is_file():
+                raise ValueError("Invalid retention state file")
+            yield entry
+
+
+def prune_checkpoints(folder, warnings):
+    try:
+        keep = int(os.environ.get("CONTINUE_KEEP_CHECKPOINTS", "20"))
+    except ValueError:
+        return
+    if keep <= 0:
+        return
+
+    bucket = folder.parent
+    removed = failures = 0
+    summary_lock_unavailable = False
+    try:
+        unlinked(bucket)
+        protected = {folder, Path(_read_checkpoint_metadata(bucket / "latest.json")["checkpoint"])}
+        state = bucket.parent
+        # An existing worker may still use a superseded job. Never wait for
+        # it while holding the project lock. Workers starting after a probe
+        # can only read pending targets that stay stable under this lock.
+        for path in _state_files(state / "locks", "summary-*.lock"):
+            try:
+                with lock(path, timeout=0):
+                    pass
+            except OSError:
+                summary_lock_unavailable = True
+                raise
+        for job in _state_files(state / "pending", "*.json"):
+            protected.add(Path(_read_checkpoint_metadata(job)["checkpoint"]))
+        # A save publishes the binding before it queues the summary job.
+        for path in _state_files(state / "bindings", "*.json"):
+            binding = _read_checkpoint_metadata(path)
+            if "checkpoint" not in binding:
+                # A newly registered session has no checkpoint yet.
+                if "saved_signature" in binding or not all(
+                    isinstance(binding.get(key), str) and binding[key]
+                    for key in ("project", "transcript", "session", "provider")
+                ):
+                    raise ValueError("Invalid unsaved binding")
+                continue
+            target = Path(binding["checkpoint"])
+            if target.parent.parent != state or ".." in target.parts or "\0" in str(target):
+                raise ValueError("Invalid binding checkpoint")
+            protected.add(target)
+        for marker in _state_files(state / "summary-results", "*.json"):
+            result = _read_checkpoint_metadata(marker)
+            if "checkpoint" in result:
+                protected.add(Path(result["checkpoint"]))
+            if "draft" in result:
+                protected.add(Path(result["draft"]).parent)
+
+        candidates = []
+        for child in bucket.iterdir():
+            if not re.fullmatch(r"[0-9]{8}T[0-9]{6}-[0-9a-fA-F]{8}", child.name):
+                continue
+            if child.is_symlink() or not child.is_dir():
+                continue
+            metadata = unlinked(child / "metadata.json")
+            if not metadata.is_file():
+                continue
+            data = _read_checkpoint_metadata(metadata)
+            if data.get("checkpoint") != str(child):
+                continue
+            holder = data.get("transcript_tail_dedup_from")
+            holder = Path(holder) if holder else None
+            try:
+                checked_checkpoint(child, bucket)
+            except ValueError:
+                if holder:
+                    protected.add(holder)
+                continue
+            created = data.get("created_ns")
+            if created is None:  # Legacy folder names have only second precision.
+                created = (child / "SESSION.md").stat().st_mtime_ns
+            candidates.append((created, child, holder))
+
+        candidates.sort(reverse=True)
+        protected.update(child for _, child, _ in candidates[:keep])
+        # References always point directly to a physical tail. Remove obsolete
+        # references first, keeping the holder even if a deletion fails.
+        for _, child, holder in sorted(candidates, key=lambda entry: entry[2] is None):
+            if child not in protected:
+                try:
+                    checked_checkpoint(child, bucket)
+                    metadata = child / "metadata.json"
+                    if not metadata.is_file() or _read_checkpoint_metadata(metadata).get("checkpoint") != str(child):
+                        raise ValueError("Checkpoint identity changed")
+                    shutil.rmtree(child)
+                    removed += 1
+                    continue
+                except (OSError, ValueError, RecursionError):
+                    failures += 1
+            if holder:
+                protected.add(holder)
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        failures += 1  # Fail closed if the protected set cannot be read.
+
+    if summary_lock_unavailable:
+        warnings.append("Checkpoint pruning skipped because a summary lock was unavailable.")
+    elif failures:
+        warnings.append(f"Checkpoint pruning encountered {failures} error(s).")
+    try:
+        log = unlinked(bucket / "pruning.log")
+        line = f"{folder.name} removed={removed} errors={failures}\n".encode("ascii")
+        previous = b""
+        try:
+            info = log.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError("Invalid pruning log")
+            if info.st_size + len(line) <= MAX_LOG_BYTES:
+                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                with os.fdopen(os.open(log, flags), "rb") as stream:
+                    if not os.path.samestat(info, os.fstat(stream.fileno())):
+                        raise ValueError("Pruning log replaced")
+                    previous = stream.read(info.st_size)
+        atomic_write_bytes(log, previous + line)
+    except (OSError, ValueError):
+        warnings.append("Checkpoint pruning log unavailable.")
+
+
+def checkpoint(project, transcript=None, state=None, expected_session=None, *, project_locked=False, summary_stack=None):
     project = Path(project).resolve(strict=True)
     if not project.is_dir():
         raise ValueError("Project must be a directory")
     state = state_path(state, project)
     tail, warnings = transcript_snapshot(transcript, project, expected_session) if transcript else (None, [])
     key = hashlib.sha256(os.path.normcase(str(project)).encode()).hexdigest()[:16]
+    # Continuity holds this lock through publication of the pending job.
+    with nullcontext() if project_locked else lock(state / "locks" / (key + ".lock"), timeout=10):
+        folder = _checkpoint(project, transcript, state / key, tail, warnings)
+        if summary_stack is not None:
+            # Hand off protection before releasing the project lock. Each
+            # standalone summary owns its lock even when two run concurrently.
+            path = state / "locks" / ("summary-standalone-" + uuid.uuid4().hex + ".lock")
+            summary_stack.callback(path.unlink, missing_ok=True)
+            summary_stack.enter_context(lock(path))
+        return folder
+
+
+def _checkpoint(project, transcript, bucket, tail, warnings):
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:8]
-    folder = state / key / stamp
+    folder = bucket / stamp
     private_mkdir(unlinked(folder))
     git_state = "Git unavailable or directory is not a Git repository."
     try:
@@ -261,6 +477,10 @@ def checkpoint(project, transcript=None, state=None, expected_session=None):
                 git_state += "\nHEAD: " + head.stdout.strip() + "\n"
     except (OSError, subprocess.TimeoutExpired):
         pass
+    status = git_state.encode("utf-8")
+    if len(status) > MAX_GIT_BYTES:
+        marker = "\n[37_continue: git status truncated]\n"
+        git_state = status[:MAX_GIT_BYTES - len(marker)].decode("utf-8", errors="ignore") + marker
     atomic_write(unlinked(folder) / "git-status.txt", git_state)
     previous = None
     note_path = project / "SESSION.md"
@@ -287,12 +507,16 @@ def checkpoint(project, transcript=None, state=None, expected_session=None):
         warnings.append("SESSION.md could not be read; previous-note copy unavailable.")
     if previous is not None:
         atomic_write(folder / "SESSION.previous.md", previous)
-    if tail is not None:
-        atomic_write(folder / "transcript-tail.jsonl", tail)
     details = {"project": str(project), "transcript": str(transcript) if transcript else None,
                "transcript_complete": transcript is None or tail is not None,
-               "created_utc": stamp, "checkpoint": str(folder), "model_status": "not_requested",
-               "warnings": warnings}
+               "created_utc": stamp, "created_ns": time.time_ns(), "checkpoint": str(folder),
+               "model_status": "not_requested", "warnings": warnings}
+    if tail is not None:
+        holder = matching_tail(bucket, tail)
+        if holder:
+            details["transcript_tail_dedup_from"] = str(holder)
+        else:
+            atomic_write(folder / "transcript-tail.jsonl", tail)
     atomic_write(folder / "metadata.json", json.dumps(details, ensure_ascii=False, indent=2))
     note = ("# Recovery checkpoint\n\n## 1. 목표\n"
             "- 기존 SESSION.previous.md와 기록을 읽고 중단된 작업을 확인한다. 자동 수집본은 완료 판정이 아니다.\n"
@@ -309,6 +533,15 @@ def checkpoint(project, transcript=None, state=None, expected_session=None):
     atomic_write(folder / "SESSION.md", note)
     # One pointer per project avoids a shared index's lost-update race.
     atomic_write(folder.parent / "latest.json", json.dumps(details, ensure_ascii=False, indent=2))
+    warning_count = len(warnings)
+    prune_checkpoints(folder, warnings)
+    if len(warnings) != warning_count:
+        updated = json.dumps(details, ensure_ascii=False, indent=2)
+        for path in (folder / "metadata.json", bucket / "latest.json"):
+            try:
+                atomic_write(path, updated)
+            except OSError:
+                print(f"Checkpoint pruning warning could not be saved to {path.name}.", file=sys.stderr)
     return folder
 
 
@@ -437,10 +670,12 @@ def main():
         match = next((i for i in discover() if os.path.normcase(i["project"]) == os.path.normcase(str(args.project.resolve()))), None)
         if match:
             args.transcript = Path(match["transcript"])
-    folder = checkpoint(args.project, args.transcript, args.state)
-    print("Saved: " + str(folder / "SESSION.md"))
-    if args.glm:
-        print("GLM: " + summarize(folder, Path.home() / ".claude/scripts/glm.py", args.glm_input))
+    with ExitStack() as summary_stack:
+        folder = checkpoint(args.project, args.transcript, state,
+                            summary_stack=summary_stack if args.glm else None)
+        print("Saved: " + str(folder / "SESSION.md"))
+        if args.glm:
+            print("GLM: " + summarize(folder, Path.home() / ".claude/scripts/glm.py", args.glm_input))
 
 
 if __name__ == "__main__":

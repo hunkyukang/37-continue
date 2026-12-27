@@ -623,11 +623,289 @@ class ContinuityTests(unittest.TestCase):
         with patch("recovery.summarize", side_effect=AssertionError("Same provider must not receive export")):
             c.cycle(self.state)
 
-    def test_incomplete_transcript_snapshot_retries_without_new_log_writes(self):
+    def checkpoint(self):
+        return c.recovery.checkpoint(self.project, state=self.state)
+
+    @patch.dict(c.os.environ, CONTINUE_KEEP_CHECKPOINTS="1")
+    def test_standalone_glm_protected_from_checkpoint_return_through_summary(self):
+        checkpoint = c.recovery.checkpoint
+
+        def concurrent_save(folder):
+            new = checkpoint(self.project, state=self.state)
+            self.assertTrue(folder.is_dir())
+            self.assertTrue(any("summary lock" in w for w in c.read(new / "metadata.json")["warnings"]))
+
+        def after_checkpoint(*args, **kwargs):
+            folder = checkpoint(*args, **kwargs)
+            concurrent_save(folder)
+            return folder
+
+        def summarize(folder, helper, reviewed):
+            concurrent_save(folder)
+            return "draft_created"
+
+        args = ["recovery.py", "--project", str(self.project), "--state", str(self.state),
+                "--glm", "--glm-input", str(self.export())]
+        with patch.object(sys, "argv", args), patch("recovery.discover", return_value=[]), \
+                patch("recovery.checkpoint", side_effect=after_checkpoint), \
+                patch("recovery.summarize", side_effect=summarize) as summary, \
+                patch("sys.stdout", new_callable=io.StringIO):
+            c.recovery.main()
+        self.checkpoint()
+        self.assertFalse(summary.call_args.args[0].exists())
+
+    @patch.dict(c.os.environ, CONTINUE_KEEP_CHECKPOINTS="1")
+    def test_pruning_requires_name_and_identity_but_accepts_legacy_metadata(self):
+        legacy = self.checkpoint()
+        data = c.read(legacy / "metadata.json")
+        del data["created_ns"]
+        c.write(legacy / "metadata.json", data)
+        c.os.utime(legacy / "SESSION.md", (1, 1))
+        unrelated = legacy.parent / "notes"
+        copied = legacy.parent / "20000101T000000-deadbeef"
+        missing = legacy.parent / "20000101T000001-deadbeef"
+        for folder in (unrelated, copied, missing):
+            shutil.copytree(legacy, folder)
+        c.write(unrelated / "metadata.json", dict(data, checkpoint=str(unrelated)))
+        del data["checkpoint"]
+        c.write(missing / "metadata.json", data)
+        self.checkpoint()
+        self.assertFalse(legacy.exists())
+        for folder in (unrelated, copied, missing):
+            self.assertTrue((folder / "SESSION.md").is_file())
+
+    @unittest.skipUnless(hasattr(c.os, "mkfifo"), "Requires FIFO support")
+    @patch.dict(c.os.environ, CONTINUE_KEEP_CHECKPOINTS="1")
+    def test_pruning_skips_fifo_log_with_warning(self):
+        log = self.checkpoint().parent / "pruning.log"
+        log.unlink()
+        c.os.mkfifo(log)
+        # Fail immediately instead of hanging if a blocking read returns.
+        def guard(opener):
+            def checked(path, *args, **kwargs):
+                self.assertNotEqual(path, log)
+                return opener(path, *args, **kwargs)
+            return checked
+
+        with patch("io.open", guard(io.open)), patch("os.open", guard(c.os.open)):
+            new = self.checkpoint()
+        self.assertTrue(log.is_fifo())
+        self.assertIn("Checkpoint pruning log unavailable.", c.read(new / "metadata.json")["warnings"])
+
+    @patch.dict(c.os.environ, CONTINUE_KEEP_CHECKPOINTS="1")
+    def test_active_summary_protects_replaced_pending_checkpoint(self):
+        binding = self.bind()
+        first = c.save(binding, self.state)
+        with c.lock(self.state / "locks" / ("summary-" + binding.stem + ".lock")):
+            with self.transcript.open("a") as stream:
+                stream.write("{}\n")
+            replacement = c.save(binding, self.state)
+            pending = self.state / "pending" / binding.name
+            self.assertEqual(c.read(pending)["checkpoint"], str(replacement))
+            new = self.checkpoint()
+            self.assertTrue((first / "SESSION.md").exists())
+            self.assertTrue(any("summary lock" in w for w in c.read(new / "metadata.json")["warnings"]))
+        self.checkpoint()
+        self.assertFalse(first.exists())
+
+    @patch.dict(c.os.environ, CONTINUE_KEEP_CHECKPOINTS="1")
+    def test_summary_result_protects_checkpoint_and_draft_parent(self):
+        with patch.dict(c.os.environ, CONTINUE_KEEP_CHECKPOINTS="0"):
+            source, artifact, obsolete = [self.checkpoint() for _ in range(3)]
+        draft = artifact / "SESSION.ai-draft.md"
+        draft.write_text("saved draft")
+        c.write(self.state / "summary-results/result.json",
+                {"status": "draft_created", "checkpoint": str(source), "draft": str(draft)})
+        self.checkpoint()
+        self.assertTrue(source.exists())
+        self.assertEqual(draft.read_text(), "saved draft")
+        self.assertFalse(obsolete.exists())
+
+    @patch.dict(c.os.environ, CONTINUE_KEEP_CHECKPOINTS="1")
+    def test_binding_protects_checkpoint_after_interrupted_queue_publication(self):
+        binding = self.bind()
+        with patch("continuity.queue_checkpoint", side_effect=OSError("interrupted")):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                c.save(binding, self.state)
+        saved = Path(c.read(binding)["checkpoint"])
+        pending = self.state / "pending" / binding.name
+        self.assertFalse(pending.exists())
+        obsolete = self.checkpoint()
+        self.checkpoint()
+        self.assertFalse(obsolete.exists())
+        self.assertTrue((saved / "SESSION.md").is_file())
+        self.assertIsNone(c.save(binding, self.state))
+        self.assertEqual(c.read(pending)["checkpoint"], str(saved))
+
+    @patch.dict(c.os.environ, CONTINUE_KEEP_CHECKPOINTS="1")
+    def test_unreadable_binding_skips_pruning_until_readable(self):
+        old = self.checkpoint()
+        binding = self.bind()
+        read_metadata = c.recovery._read_checkpoint_metadata
+
+        def read_except_binding(path):
+            if path == binding:
+                raise PermissionError
+            return read_metadata(path)
+
+        with patch.object(c.recovery, "_read_checkpoint_metadata", side_effect=read_except_binding):
+            self.checkpoint()
+        self.assertTrue(old.exists())
+        self.checkpoint()
+        self.assertFalse(old.exists())
+
+    @patch.dict(c.os.environ, CONTINUE_KEEP_CHECKPOINTS="1")
+    def test_invalid_binding_skips_pruning(self):
+        old = self.checkpoint()
+        binding = self.bind()
+        for content in ("{", "{}", '{"checkpoint": null}', '{"checkpoint": ""}'):
+            with self.subTest(content=content):
+                binding.write_text(content, encoding="utf-8")
+                new = self.checkpoint()
+                self.assertTrue(old.exists())
+                self.assertTrue(any("pruning" in w for w in c.read(new / "metadata.json")["warnings"]))
+
+    def test_unchanged_save_restores_pending_only_under_project_lock(self):
+        binding = self.bind()
+        folder = c.save(binding, self.state)
+        pending = self.state / "pending" / binding.name
+        pending.unlink()
+        with c.lock(self.state / "locks" / (c.project_key(self.project) + ".lock")):
+            with self.assertRaises(OSError):
+                c.save(binding, self.state)
+            self.assertFalse(pending.exists())
+        self.assertIsNone(c.save(binding, self.state))
+        self.assertEqual(c.read(pending)["checkpoint"], str(folder))
+
+    @patch.dict(c.os.environ, CONTINUE_KEEP_CHECKPOINTS="1")
+    def test_dormant_bucket_is_untouched_on_read_and_other_project_save(self):
+        first = self.checkpoint()
+        with patch.dict(c.os.environ, CONTINUE_KEEP_CHECKPOINTS="0"):
+            old = self.checkpoint()
+        c.os.utime(old, (1, 1))
+        log = old.parent / "pruning.log"
+        before = log.read_bytes()
+        other = self.base / "other"
+        other.mkdir()
+        c.recovery.checkpoint(other, state=self.state)
+        self.assertEqual(c.latest(self.project, self.state), old)
+        self.assertTrue(first.exists())
+        self.assertEqual(old.stat().st_mtime, 1)
+        self.assertEqual(log.read_bytes(), before)
+
+    @patch.dict(c.os.environ, CONTINUE_KEEP_CHECKPOINTS="2")
+    def test_retention_keeps_newest_and_bounds_log(self):
+        first, second, third, fourth = [self.checkpoint() for _ in range(4)]
+        self.assertFalse(first.exists())
+        self.assertFalse(second.exists())
+        self.assertTrue(third.exists())
+        self.assertTrue(fourth.exists())
+        log = first.parent / "pruning.log"
+        self.assertEqual(len(log.read_text().splitlines()), 4)
+        log.write_bytes(b"x" * c.recovery.MAX_LOG_BYTES)
+        self.checkpoint()
+        self.assertLessEqual(log.stat().st_size, c.recovery.MAX_LOG_BYTES)
+        self.assertIn("removed=1", log.read_text())
+
+    @patch.dict(c.os.environ, CONTINUE_KEEP_CHECKPOINTS="1")
+    def test_retention_protects_pointer_pending_and_new_checkpoint(self):
+        with patch.dict(c.os.environ, CONTINUE_KEEP_CHECKPOINTS="0"):
+            latest, pending, obsolete, new = [self.checkpoint() for _ in range(4)]
+        c.write(latest.parent / "latest.json", c.read(latest / "metadata.json"))
+        c.write(self.state / "pending/job.json", {"checkpoint": str(pending)})
+        c.recovery.prune_checkpoints(new, [])
+        self.assertEqual(c.latest(self.project, self.state), latest)
+        self.assertTrue(pending.exists())
+        self.assertTrue(new.exists())
+        self.assertFalse(obsolete.exists())
+
+    @unittest.skipUnless(c.os.name == "posix", "POSIX symlinks")
+    @patch.dict(c.os.environ, CONTINUE_KEEP_CHECKPOINTS="1")
+    def test_pruning_skips_links_and_incomplete_folders(self):
+        old = self.checkpoint()
+        outside = self.base / "outside"
+        shutil.copytree(old, outside)
+        link = old.parent / "link"
+        link.symlink_to(outside)
+        partial = old.parent / "partial"
+        partial.mkdir()
+        (partial / "SESSION.md").touch()
+        self.checkpoint()
+        self.assertFalse(old.exists())
+        self.assertTrue(link.is_symlink())
+        self.assertTrue((outside / "SESSION.md").exists())
+        self.assertTrue(partial.exists())
+        bucket = old.parent
+        bucket.rename(self.base / "moved")
+        bucket.symlink_to(self.base / "moved")
+        with self.assertRaises(ValueError):
+            self.checkpoint()
+
+    @patch.dict(c.os.environ, CONTINUE_KEEP_CHECKPOINTS="1")
+    def test_prune_failure_warns_without_exposing_exception(self):
+        first = self.checkpoint()
+        with patch("recovery.shutil.rmtree", side_effect=PermissionError("SECRET")):
+            new = self.checkpoint()
+        self.assertTrue(first.exists())
+        self.assertTrue(c.read(new / "metadata.json")["warnings"])
+        self.assertEqual(c.read(new.parent / "latest.json")["warnings"],
+                         c.read(new / "metadata.json")["warnings"])
+        self.assertNotIn("SECRET", (new.parent / "pruning.log").read_text())
+        self.assertEqual(c.latest(self.project, self.state), new)
+
+    @patch.dict(c.os.environ, CONTINUE_KEEP_CHECKPOINTS="1")
+    def test_deduplicated_latest_reads_and_protects_original_tail(self):
+        def capture():
+            return c.recovery.checkpoint(self.project, self.transcript, self.state)
+
+        first, second, third = [capture() for _ in range(3)]
+        self.assertFalse(second.exists())
+        self.assertTrue((first / "transcript-tail.jsonl").is_file())
+        self.assertFalse((third / "transcript-tail.jsonl").exists())
+        data = c.read(third / "metadata.json")
+        self.assertTrue(data["transcript_complete"])
+        self.assertEqual(data["transcript_tail_dedup_from"], str(first))
+        self.assertEqual(c.latest(self.project, self.state), third)
+        with patch("sys.stdout", new_callable=io.StringIO) as output:
+            c.hook({"hook_event_name": "SessionStart", "cwd": str(self.project)}, "openai", self.state)
+        self.assertIn(str(third / "SESSION.md"), output.getvalue())
+        with self.transcript.open("a") as stream:
+            stream.write("{}\n")
+        changed = capture()
+        self.assertTrue((changed / "transcript-tail.jsonl").is_file())
+        self.assertFalse(third.exists())
+        self.assertFalse(first.exists())
+
+    @patch.dict(c.os.environ, CONTINUE_KEEP_CHECKPOINTS="1")
+    def test_failed_dedup_deletion_preserves_tail(self):
+        holder = c.recovery.checkpoint(self.project, self.transcript, self.state)
+        reference = c.recovery.checkpoint(self.project, self.transcript, self.state)
+        with patch("recovery.shutil.rmtree", side_effect=PermissionError) as remove:
+            self.checkpoint()
+        remove.assert_called_once_with(reference)
+        self.assertTrue((holder / "transcript-tail.jsonl").exists())
+
+    @patch.dict(c.os.environ)
+    def test_default_retention_and_invalid_values(self):
+        c.os.environ.pop("CONTINUE_KEEP_CHECKPOINTS", None)
+        folders = [self.checkpoint() for _ in range(21)]
+        self.assertFalse(folders[0].exists())
+        self.assertTrue(all(folder.exists() for folder in folders[1:]))
+        for value in ("0", "-1", "invalid"):
+            with self.subTest(value=value), patch.dict(c.os.environ, CONTINUE_KEEP_CHECKPOINTS=value):
+                self.checkpoint()
+                self.assertTrue(folders[1].exists())
+
+    def test_incomplete_transcript_snapshot_waits_for_signature_change(self):
         binding = self.bind()
         with patch("recovery.transcript_snapshot", return_value=(None, ["Verified transcript stream could not be fully read; tail unavailable."])):
             incomplete = c.save(binding, self.state)
         self.assertFalse((incomplete / "transcript-tail.jsonl").exists())
+        self.assertIsNone(c.save(binding, self.state))
+        c.cycle(self.state)
+        self.assertEqual(list(incomplete.parent.glob("*/SESSION.md")), [incomplete / "SESSION.md"])
+        with self.transcript.open("a") as stream:
+            stream.write("{}\n")
         recovered = c.save(binding, self.state)
         self.assertIsNotNone(recovered)
         self.assertTrue((recovered / "transcript-tail.jsonl").is_file())

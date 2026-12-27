@@ -1,7 +1,5 @@
 """Save bound sessions; never resume, kill, or keep the machine awake."""
 import argparse
-from contextlib import contextmanager
-import errno
 import hashlib
 import json
 import os
@@ -12,6 +10,7 @@ import sys
 import time
 
 import recovery
+from recovery import checked_checkpoint, lock
 
 
 def key(value):
@@ -29,43 +28,6 @@ def write(path, value):
     path = Path(path)
     recovery.private_mkdir(path.parent)
     recovery.atomic_write(path, json.dumps(value, ensure_ascii=False, indent=2))
-
-
-@contextmanager
-def lock(path, timeout=0):
-    path = recovery.unlinked(Path(path).absolute())
-    recovery.private_mkdir(path.parent)
-
-    def open_lock(name, flags):
-        return os.open(name, flags | getattr(os, "O_NOFOLLOW", 0), 0o600)
-
-    with open(path, "a+b", opener=open_lock) as stream:
-        if os.fstat(stream.fileno()).st_size == 0:
-            stream.write(b"0")
-            stream.flush()
-        deadline = time.monotonic() + timeout
-        while True:
-            stream.seek(0)
-            try:
-                if os.name == "nt":
-                    import msvcrt
-                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except OSError as error:
-                if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK) or time.monotonic() >= deadline:
-                    raise
-                time.sleep(min(.05, max(0, deadline - time.monotonic())))
-        try:
-            yield
-        finally:
-            stream.seek(0)
-            if os.name == "nt":
-                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(stream, fcntl.LOCK_UN)
 
 
 def root(state=None):
@@ -116,15 +78,6 @@ def register(project, transcript, session, provider, state=None, lock_timeout=0)
                     binding[field] = old[field]
         write(checked_binding(path, state), binding)
     return path
-
-
-def checked_checkpoint(path, bucket):
-    folder = recovery.unlinked(path)
-    if folder.parent != bucket or not recovery.unlinked(folder / "SESSION.md").is_file():
-        raise ValueError("Invalid or incomplete checkpoint")
-    for name in ("metadata.json", "SESSION.ai-draft.md", "handoff-input.json"):
-        recovery.unlinked(folder / name)
-    return folder
 
 
 def latest(project, state=None):
@@ -287,15 +240,16 @@ def save(binding_path, state=None, force=False, lock_timeout=0):
         provider = session_provider(item["provider"], info)
         stat = transcript.stat()
         signature = [stat.st_mtime_ns, stat.st_size]
-        if not force and item.get("saved_signature") == signature:
-            if item["provider"] != provider:
-                item["provider"] = provider
-                write(checked_binding(binding_path, state), item)
-            queue_checkpoint(binding_path, item, state)
-            return None
-        item["provider"] = provider
         with lock(state / "locks" / (project_key(project) + ".lock"), timeout=lock_timeout):
-            folder = recovery.checkpoint(project, transcript, state, expected_session=item["session"])
+            if not force and item.get("saved_signature") == signature:
+                if item["provider"] != provider:
+                    item["provider"] = provider
+                    write(checked_binding(binding_path, state), item)
+                queue_checkpoint(binding_path, item, state)
+                return None
+            item["provider"] = provider
+            folder = recovery.checkpoint(project, transcript, state, expected_session=item["session"],
+                                         project_locked=True)
             try:
                 publish_pointer(project, folder, item["session"])
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -303,10 +257,8 @@ def save(binding_path, state=None, force=False, lock_timeout=0):
                 data["warnings"].append("Project pointer unavailable: " + type(exc).__name__)
                 write(folder / "metadata.json", data)
             item["checkpoint"] = str(folder)
-            if read(folder / "metadata.json").get("transcript_complete", True):
-                item["saved_signature"] = signature
-            else:
-                item.pop("saved_signature", None)
+            # Even an incomplete snapshot is final for this signature unless forced.
+            item["saved_signature"] = signature
             write(checked_binding(binding_path, state), item)
             # Queue AI work only after the durable local checkpoint.
             queue_checkpoint(binding_path, item, state)
@@ -559,7 +511,7 @@ def main():
         # Explicit project-only summary request; no guessed transcript/session.
         project = args.project.resolve(strict=True)
         with lock(state / "locks" / (project_key(project) + ".lock")):
-            folder = recovery.checkpoint(project, state=state)
+            folder = recovery.checkpoint(project, state=state, project_locked=True)
             try:
                 publish_pointer(project, folder, "manual-export")
             except (OSError, ValueError, subprocess.SubprocessError):

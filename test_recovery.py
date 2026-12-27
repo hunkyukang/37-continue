@@ -336,6 +336,14 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(recovery.summarize(folder, "fake.py", self.reviewed), "failed_or_timeout")
         self.assertTrue((folder / "SESSION.md").exists())
 
+    def test_git_status_byte_limit_and_marker(self):
+        status = subprocess.CompletedProcess([], 0, "한" * 100_000, "")
+        with patch("recovery.run_git", return_value=status):
+            folder = recovery.checkpoint(self.project, state=self.state)
+        content = (folder / "git-status.txt").read_bytes()
+        self.assertLessEqual(len(content), 256 * 1024)
+        self.assertTrue(content.decode("utf-8").endswith("\n[37_continue: git status truncated]\n"))
+
     def test_git_state_and_unique_repeated_checkpoints(self):
         subprocess.run(["git", "init", str(self.project)], check=True, capture_output=True)
         (self.project / "changed.txt").write_text("saved content")
