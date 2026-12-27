@@ -1,5 +1,6 @@
 import io
 import os
+import shlex
 import shutil
 import json
 from pathlib import Path
@@ -409,6 +410,65 @@ class ContinuityTests(unittest.TestCase):
         self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
         self.assertEqual(backup.read_bytes(), original)
 
+    def test_statusline_only_install_backs_up_settings_once(self):
+        path = self.base / ".claude/settings.json"
+        backup = self.base / "backup"
+        c.write(path, {"hooks": {}, "model": "keep"})
+        original = path.read_bytes()
+        with patch.object(install_hooks, "__file__", str(self.project / "install_hooks.py")):
+            self.assertTrue(install_hooks.install(path, (), "unknown", backup))
+            self.assertFalse(install_hooks.install(path, (), "unknown", backup))
+        self.assertEqual((backup / ".claude-settings.json").read_bytes(), original)
+        args = [os.path.abspath(sys.executable), str(self.project / "statusline.py")]
+        expected = ('"{}" "{}"'.format(*args) if os.name == "nt" else shlex.join(args))
+        self.assertEqual(c.read(path)["statusLine"], {"type": "command", "command": expected})
+
+    def test_moved_statusline_preserved_even_with_matching_hook(self):
+        path = self.base / ".claude/settings.json"
+        with patch.object(install_hooks, "__file__", str(self.project / "install_hooks.py")):
+            install_hooks.install(path, ("Stop",), "unknown", self.base / "old")
+        data = c.read(path)
+        data["statusLine"]["padding"] = 2
+        c.write(path, data)
+        warnings = []
+        install_hooks.install(path, ("Stop",), "unknown", self.base / "new", warnings)
+        self.assertEqual(c.read(path)["statusLine"], data["statusLine"])
+        self.assertIn("enable it manually", warnings[0])
+
+    def test_exact_statusline_variants_preserve_padding(self):
+        path = self.base / ".claude/settings.json"
+        args = [os.path.abspath(sys.executable), str(Path(c.__file__).resolve().with_name("statusline.py"))]
+        expected = install_hooks.shell_command(args)
+        for command in (expected, subprocess.list2cmdline(args)):
+            c.write(path, {"statusLine": dict(type="command", command=command, padding=2)})
+            warnings = []
+            install_hooks.install(path, (), "unknown", self.base / "backup", warnings)
+            self.assertEqual(warnings, [])
+            self.assertEqual(c.read(path)["statusLine"], dict(type="command", command=expected, padding=2))
+
+    def test_foreign_statusline_preserved_and_manual_command_printed_even_on_rerun(self):
+        path = self.base / ".claude/settings.json"
+        foreign = {"type": "command", "command": install_hooks.shell_command(
+            [os.path.abspath(sys.executable), str(self.project / "statusline.py")])}
+        c.write(path, {"statusLine": foreign})
+        with patch.object(Path, "home", return_value=self.base), patch("sys.stdout"), \
+                patch("recovery.state_path", return_value=self.state), \
+                patch("sys.stderr", new_callable=io.StringIO) as err:
+            install_hooks.main()
+            install_hooks.main()
+        self.assertEqual(c.read(path)["statusLine"], foreign)
+        self.assertNotIn("statusLine", c.read(self.base / ".codex/hooks.json"))
+        expected = install_hooks.shell_command(
+            [os.path.abspath(sys.executable), str(Path(c.__file__).resolve().with_name("statusline.py"))])
+        self.assertEqual(err.getvalue().count("Claude Code usage detection"), 2)
+        self.assertEqual(err.getvalue().count(json.dumps({"type": "command", "command": expected})), 2)
+        portable = {"type": "command", "command": '"python.exe" "statusline.py"'}
+        c.write(path, {"statusLine": portable})
+        warnings = []
+        install_hooks.install(path, (), "unknown", self.base / "backup", warnings)
+        self.assertEqual(c.read(path)["statusLine"], portable)
+        self.assertIn("enable it manually", warnings[0])
+
     def test_explicit_summary_queues_only_project_without_guessing_transcript(self):
         with patch.object(sys, "argv", ["continuity.py", "summarize", "--project", str(self.project),
                                        "--state", str(self.state), "--provider", "openai"]), \
@@ -423,9 +483,10 @@ class ContinuityTests(unittest.TestCase):
         path = self.base / "codex" / "hooks.json"
         existing = {"type": "command", "command": '"python.exe" "continuity.py" hook --provider openai',
                     "timeout": 60}
-        c.write(path, {"hooks": {"Stop": [{"hooks": [existing]}]}})
+        c.write(path, {"hooks": {"Stop": [{"hooks": [existing]}]}, "statusLine": "keep"})
         backups = self.base / "backups"
         self.assertTrue(install_hooks.install(path, ("Stop",), "openai", backups))
+        self.assertEqual(c.read(path)["statusLine"], "keep")
         after = c.read(path)["hooks"]["Stop"][0]["hooks"]
         self.assertEqual(len(after), 1)
         self.assertNotEqual(after[0]["command"], existing["command"])

@@ -19,7 +19,17 @@ def powershell_command(arguments):
     return "& " + " ".join("'" + str(argument).replace("'", "''") + "'" for argument in arguments)
 
 
-def install(path, events, provider, backup_root):
+def shell_command(arguments):
+    if os.name == "nt":
+        # The fallback may run under cmd.exe or Bash. Refuse ambiguous
+        # expansion/quoting characters even inside double quotes.
+        if any(not (ch.isalnum() or ch in " ._-:/\\()'") for arg in arguments for ch in arg):
+            raise ValueError("Unsupported shell characters in Windows hook path or provider")
+        return " ".join('"' + arg + '"' for arg in arguments)
+    return shlex.join(arguments)
+
+
+def install(path, events, provider, backup_root, warnings=None):
     path = Path(path)
     if path.is_symlink():
         # atomic replace would silently swap the link for a regular file and
@@ -44,14 +54,22 @@ def install(path, events, provider, backup_root):
     hooks = data.setdefault("hooks", {})
     arguments = [os.path.abspath(sys.executable), str(Path(__file__).resolve().with_name("continuity.py")),
                  "hook", "--provider", provider]
-    if os.name == "nt":
-        # The fallback may run under cmd.exe or Bash. Refuse ambiguous
-        # expansion/quoting characters even inside double quotes.
-        if any(not (ch.isalnum() or ch in " ._-:/\\()'") for arg in arguments for ch in arg):
-            raise ValueError("Unsupported shell characters in Windows hook path or provider")
-        command = " ".join('"' + arg + '"' for arg in arguments)
-    else:
-        command = shlex.join(arguments)
+    command = shell_command(arguments)
+    if provider == "unknown" and path.name == "settings.json":
+        script = Path(__file__).resolve().with_name("statusline.py")
+        status_args = [arguments[0], str(script)]
+        status = {"type": "command", "command": shell_command(status_args)}
+        recognized = (status["command"], subprocess.list2cmdline(status_args))
+        existing = data.get("statusLine")
+        if "statusLine" not in data:
+            data["statusLine"] = status
+        elif (isinstance(existing, dict) and existing.get("type") == "command"
+              and existing.get("command") in recognized):
+            existing.update(status)
+        elif warnings is not None:
+            warnings.append(f"Warning: preserved existing statusLine in {path}. "
+                            "Claude Code usage detection requires the 37_continue status line. "
+                            f"To enable it manually, set statusLine to {json.dumps(status)}")
     legacy = subprocess.list2cmdline(arguments)
     portable = f'"python.exe" "continuity.py" hook --provider {provider}'
     for event in events:
@@ -114,8 +132,11 @@ def main():
         datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:8])
     install(Path.home() / ".codex/hooks.json", ("SessionStart", "Stop", "PreCompact"),
             "openai", backup)
+    warnings = []
     install(Path.home() / ".claude/settings.json", ("SessionStart", "Stop", "StopFailure", "PreCompact"),
-            "unknown", backup)
+            "unknown", backup, warnings=warnings)
+    for warning in warnings:
+        print(warning, file=sys.stderr)
     trim_config_backups(backup.parent)
     print("Hook definitions written; no clients restarted. "
           "Codex trust approval and actual hook execution are NOT verified. "

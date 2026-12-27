@@ -19,9 +19,11 @@
 | --- | --- |
 | `recovery.py` | 체크포인트 저장·목록·선택, 선택적 GLM 요약 연동 |
 | `continuity.py` | 세션 등록·저장·최신 인수인계 조회, 훅 진입점, export 승인·요약 |
+| `usage.py` | 사용량 분석, 임계값 확인, 인수인계 단계 관리 |
+| `statusline.py` | Claude Code 상태 줄에 사용량을 표시하고 로컬에 저장 |
 | `install_hooks.py` | 기존 핸들러를 교체하지 않고 훅을 병합 설치 (백업 포함) |
 | `summary_bridge.py` | 요약 헬퍼의 API 형식 변환 브리지 |
-| `test_recovery.py`, `test_continuity.py` | 회귀 테스트 |
+| `test_recovery.py`, `test_continuity.py`, `test_usage.py` | 회귀 테스트 |
 
 ## 빠른 시작
 
@@ -53,6 +55,23 @@ python continuity.py latest --project <프로젝트 경로>
 
 훅 설치는 `install_hooks.py`가 담당한다. 기존 훅 설정을 덮어쓰지 않고 병합하며, 변경 전 백업을 남긴다. 신규 훅은 다음 새 세션부터 적용된다.
 
+## 사용량 감지와 인수인계
+
+`python install_hooks.py`로 훅을 설치하면 `Stop` 훅이 체크포인트를 저장한 뒤 두 가지 기준을 확인한다.
+
+| 경우 | 인수인계 조건 | 환경 변수 | 기본값 |
+| --- | --- | --- | --- |
+| 1. 컨텍스트 | 컨텍스트 창 사용률이 기준 이상 | `CONTINUE_CONTEXT_THRESHOLD_PERCENT` | 80% |
+| 2. 할당량 | 확인 가능한 기간별 할당량 중 가장 높은 사용률이 기준 이상 | `CONTINUE_QUOTA_THRESHOLD_PERCENT` | 90% |
+
+환경 변수에는 0보다 크고 100 이하인 숫자를 넣는다. 잘못된 값은 해당 기준만 비활성화한다. 두 조건을 동시에 충족하면 할당량을 우선한다.
+
+사용률이 기준에 도달할 때마다 에이전트에게 현재 상태, 결정 사항, 수용 기준, 미해결 사항과 다음 단계를 프로젝트의 `SESSION.md`에 기록하고 작업을 멈추라고 한 번 지시한다. 두 사용률을 모두 확인할 수 있고 활성화된 각 기준보다 사용률이 10%포인트 넘게 낮아지면, 같은 세션에서도 다음에 기준에 도달할 때 다시 지시할 수 있다. 이후 `Stop` 훅이 파일 내용의 변화를 감지하면 `clear-ready` 알림을 한 번 보낸다. **기록을 확인한 뒤 사용자가 직접 `/clear`를 실행한다.** 도구가 자동으로 세션을 초기화하거나 클라이언트를 재시작하거나 프로세스를 종료하지 않는다.
+
+- **Claude Code** 사용량 감지에는 `statusline.py`가 필요하다. 설치 프로그램은 `~/.claude/settings.json`에 `statusLine`이 없으면 추가하고 이 도구의 기존 명령이면 경로를 갱신한다. 이전 설치 경로를 가리키는 명령을 포함해 다른 상태 줄은 보존한다. 직접 전환하려면 설치 경고에 표시된 정확한 명령이 담긴 JSON 객체를 `statusLine` 값으로 설정한다. GLM 모델이나 z.ai 등 Anthropic 이외의 서버로 연결한 Claude Code는 감지 대상에서 제외한다.
+- **Codex**는 전사문 끝부분의 비공식 `token_count` 형식을 읽는다. 해석할 수 없는 사용량은 미상(`unknown`)으로 처리하며 해당 값으로 인수인계를 시작하지 않는다.
+- `python continuity.py status`로 최근 사용률, 적용 중인 기준, 인수인계 단계와 사유를 확인한다.
+
 ## 체크포인트 보관 정책
 
 - 날짜나 경과 시간으로 삭제하지 않는다. 해당 프로젝트에 새 체크포인트를 저장할 때만 정리한다. 조회하거나 다른 프로젝트를 저장해도 휴면 프로젝트의 최신 체크포인트는 계속 남는다.
@@ -79,7 +98,7 @@ python continuity.py latest --project <프로젝트 경로>
 ## 검증 상태
 
 - GitHub Actions CI는 Ubuntu와 Windows에서 Python 3.10 및 3.13으로 테스트를 실행한다.
-- `python3 -m unittest test_recovery test_continuity`: Linux에서 157개 실행, 152개 통과, 5개 스킵(Windows 전용 및 `pwsh` 필요 테스트). 임시 디렉터리는 Git 작업 트리 밖에 있어야 한다.
+- `python3 -m unittest test_recovery test_continuity test_usage`: Linux에서 186개 실행, 181개 통과, 5개 스킵(Windows 전용 및 `pwsh` 필요 테스트). 임시 디렉터리는 Git 작업 트리 밖에 있어야 한다.
 - 깨끗한 임시 홈에서 훅 설치 → SessionStart/Stop 훅 → 체크포인트 저장 → 새 세션 복구 안내까지 실제 흐름을 확인했다(2026-12-15).
 - Linux에서 실제 Codex 클라이언트(codex-cli 0.177.3)가 훅을 실행하는 것을 확인했다(2026-12-15): Stop 훅이 체크포인트를 만들고, 다음 새 세션 SessionStart 훅이 이전 체크포인트 경로를 컨텍스트에 주입했다. 단, Codex 훅 신뢰 승인이 필요하다. 신뢰 승인 전에는 비대화형 `codex exec`에서 훅이 조용히 실행되지 않았다. 대화형 세션의 `/hooks`에서 검토·승인하라.
 - 훅·예약 작업 신규 설치 경로는 깨끗한 Windows 환경에서 아직 검증되지 않았다.
@@ -109,9 +128,11 @@ A local-first agent session recovery tool. When an AI coding session (Codex, Cla
 | --- | --- |
 | `recovery.py` | Checkpoint save/list/select, optional GLM summary |
 | `continuity.py` | Session register/save/latest handoff, hook entry point, export approval |
+| `usage.py` | Parses usage, checks thresholds and tracks handoff progress |
+| `statusline.py` | Displays and records Claude Code usage locally |
 | `install_hooks.py` | Merges hooks without replacing existing handlers (with backup) |
 | `summary_bridge.py` | API format bridge for the summary helper |
-| `test_recovery.py`, `test_continuity.py` | Regression tests |
+| `test_recovery.py`, `test_continuity.py`, `test_usage.py` | Regression tests |
 
 ## Quick start
 
@@ -134,6 +155,23 @@ python continuity.py status --project <project path> --state <state path>
 python continuity.py save --project <project path> --transcript <transcript path>
 python continuity.py latest --project <project path>
 ```
+
+## Usage detection and handoff
+
+Run `python install_hooks.py` to merge hooks and back up existing settings before changes. After saving a checkpoint, the `Stop` hook checks two thresholds.
+
+| Case | Trigger | Environment variable | Default |
+| --- | --- | --- | --- |
+| 1. Context | Context window usage reaches the threshold | `CONTINUE_CONTEXT_THRESHOLD_PERCENT` | 80% |
+| 2. Quota | The highest usage across known quota windows reaches the threshold | `CONTINUE_QUOTA_THRESHOLD_PERCENT` | 90% |
+
+Set either variable to a number greater than 0 and at most 100. An invalid value disables only that threshold. Quota takes priority if both thresholds are reached.
+
+At each threshold crossing, the hook asks the agent once to record the current state, decisions, acceptance criteria, open issues and next steps in the project's `SESSION.md`, then stop. Once both readings are known and usage is more than 10 percentage points below each enabled threshold, a later crossing can trigger another instruction in the same session. When a later `Stop` detects a change in the file's contents, it sends one `clear-ready` notice. **Review the notes and run `/clear` manually.** The tool never clears a session, restarts a client or kills a process automatically.
+
+- **Claude Code** usage detection requires `statusline.py`. The installer adds a missing `statusLine` in `~/.claude/settings.json` or updates the path for its own command. It preserves other status lines, including commands pointing to a previous installation path. To switch manually, set `statusLine` to the JSON object printed in the installer warning, which includes the exact command. Detection excludes Claude Code using GLM models or routed through z.ai or other non-Anthropic hosts.
+- **Codex** reads `token_count` events near the end of the transcript. The format is unofficial. Readings that cannot be parsed remain unknown and cannot trigger a handoff.
+- Run `python continuity.py status` to see the latest usage, active thresholds, handoff phase and reason.
 
 ## Checkpoint retention
 
@@ -162,7 +200,7 @@ python continuity.py latest --project <project path>
 ## Verification status
 
 - GitHub Actions CI runs the test suite on Ubuntu and Windows with Python 3.10 and 3.13.
-- `python3 -m unittest test_recovery test_continuity`: 157 tests on Linux, 152 passed, 5 skipped (Windows-only tests and tests requiring `pwsh`). The temporary directory must be outside Git worktrees.
+- `python3 -m unittest test_recovery test_continuity test_usage`: 186 tests on Linux, 181 passed, 5 skipped (Windows-only tests and tests requiring `pwsh`). The temporary directory must be outside Git worktrees.
 - Verified end to end in a clean temporary home: hook install, SessionStart/Stop hooks, checkpoint save, and previous-checkpoint surfacing in a new session (2026-12-15).
 - Verified on Linux with the real Codex client (codex-cli 0.177.3, 2026-12-15): the Stop hook created a checkpoint and the next session's SessionStart hook injected the previous checkpoint path into context. Codex hook trust approval is required; before approval, hooks silently did not run under non-interactive `codex exec`. Review and approve them via `/hooks` in an interactive session.
 - Fresh hook/scheduled-task installation on a clean Windows machine is not yet verified.
