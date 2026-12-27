@@ -76,6 +76,26 @@ class ContinuityTests(unittest.TestCase):
             self.assertEqual(c.process_summary(job, self.state), "export_reapproval_required")
             helper.assert_not_called()
 
+    def test_export_size_limit_precedes_json_parsing(self):
+        path = self.export()
+        raw = path.read_bytes().ljust(1024 * 1024)
+        path.write_bytes(raw)
+        self.assertIn("synthetic goal", c.clean_export(path))
+        path.write_bytes(raw + b" ")
+        with patch.object(c.json, "loads") as parse:
+            with self.assertRaisesRegex(ValueError, "1 MiB"):
+                c.export_snapshot(path)
+            parse.assert_not_called()
+
+    def test_invalid_provider_cannot_replace_policy(self):
+        path = self.export()
+        c.approve_export(self.project, path, "unknown", self.state)
+        policy = next((self.state / "policies").glob("*.json"))
+        original = policy.read_bytes()
+        with self.assertRaisesRegex(ValueError, "provider"):
+            c.approve_export(self.project, path, "other", self.state)
+        self.assertEqual(policy.read_bytes(), original)
+
     def test_python_approval_pins_content_by_default(self):
         export = self.export()
         c.approve_export(self.project, export, "zai", self.state)
@@ -232,6 +252,22 @@ class ContinuityTests(unittest.TestCase):
             c.register(self.base, self.transcript, "session-A", "openai", self.state)
         self.assertFalse(self.state.exists())
 
+    def test_hook_install_rejects_invalid_config_before_merge(self):
+        path = self.base / "hooks.json"
+        backup = self.base / "backup"
+        cases = ["{", "[]", '{"hooks": null}']
+        for groups in ({}, [None], [{"hooks": {}}], [{"hooks": [1]}]):
+            cases.append(json.dumps({"hooks": {"Other": groups}}))
+        for case in cases:
+            with self.subTest(case=case):
+                original = case.encode("utf-8-sig") + b"\r\n"
+                path.write_bytes(original)
+                with self.assertRaises(ValueError) as error:
+                    install_hooks.install(path, ("Stop",), "openai", backup)
+                self.assertIn(str(path), str(error.exception))
+                self.assertEqual(path.read_bytes(), original)
+                self.assertFalse(backup.exists())
+
     def test_hook_install_preserves_existing_settings_and_is_idempotent(self):
         path = self.base / "claude" / "settings.json"
         previous = {"model": "keep-current", "hooks": {"Stop": [
@@ -374,6 +410,42 @@ class ContinuityTests(unittest.TestCase):
         c.write(path, data)
         with self.assertRaises(ValueError):
             c.approve_export(self.project, path, "zai", self.state)
+
+    def test_cycle_reports_files_but_ignores_missing_directories(self):
+        status = self.state / "worker-status.json"
+        c.cycle(self.state)
+        self.assertEqual(c.read(status)["errors"], [])
+        for name, kind in (("bindings", "binding"), ("pending", "job")):
+            with self.subTest(name=name):
+                path = self.state / name
+                path.write_bytes(b"file")
+                c.cycle(self.state)
+                self.assertEqual(c.read(status)["errors"][0][kind], name)
+                self.assertEqual(path.read_bytes(), b"file")
+                path.unlink()
+
+    def test_cycle_skips_linked_pending_and_keeps_local_checkpoint(self):
+        binding = self.bind()
+        outside = self.base / "outside"
+        job = outside / "foreign.json"
+        c.write(job, {"checkpoint": "foreign"})
+        self.link(self.state / "pending", outside)
+        with patch.object(c, "process_summary") as process:
+            c.cycle(self.state)
+            process.assert_not_called()
+        self.assertEqual(list(outside.iterdir()), [job])
+        self.assertTrue(c.read(binding)["checkpoint"])
+        errors = c.read(self.state / "worker-status.json")["errors"]
+        self.assertTrue(any(e.get("job") == "pending" for e in errors))
+
+    def test_hook_rejects_malformed_payloads(self):
+        for payload, field in (([], "payload"), ({}, "cwd"), ({"cwd": 1}, "cwd"),
+                               ({"cwd": ""}, "cwd"),
+                               ({"cwd": ".", "transcript_path": None}, "transcript_path"),
+                               ({"cwd": ".", "session_id": []}, "session_id"),
+                               ({"cwd": ".", "transcript_path": "log"}, "session_id")):
+            with self.subTest(payload=payload), self.assertRaisesRegex(ValueError, field):
+                c.hook(payload, "openai", self.state)
 
     def test_one_broken_binding_does_not_block_others(self):
         binding = self.bind()

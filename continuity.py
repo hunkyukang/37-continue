@@ -247,9 +247,16 @@ def preserve_corrupt_queue(pending, state):
         raise
 
 
+def checked_directory(path):
+    path = recovery.unlinked(path)
+    if path.exists() and not path.is_dir():
+        raise NotADirectoryError(str(path))
+    return path
+
+
 def queue_checkpoint(binding_path, item, state):
     folder = checked_checkpoint(item["checkpoint"], state / project_key(item["project"]))
-    pending = state / "pending" / (binding_path.stem + ".json")
+    pending = checked_directory(state / "pending") / (binding_path.stem + ".json")
     expected = {"binding": str(binding_path), "checkpoint": str(folder)}
     if pending.is_symlink():
         raise ValueError("Unsafe pending queue link")
@@ -308,6 +315,8 @@ def save(binding_path, state=None, force=False, lock_timeout=0):
 
 def approve_export(project, export_file, provider, state=None, *, allow_future_edits=False):
     """Pin reviewed content unless the caller explicitly approves future edits."""
+    if provider not in ("openai", "zai", "unknown"):
+        raise ValueError("Invalid export provider")
     project = Path(project).resolve(strict=True)
     export_file = Path(export_file).absolute()
     text, identity = export_snapshot(export_file)
@@ -326,11 +335,15 @@ def export_snapshot(path):
     if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
         raise ValueError("Export must be a regular file with a single link")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    with os.fdopen(os.open(path, flags), "r", encoding="utf-8-sig") as stream:
+    with os.fdopen(os.open(path, flags), "rb") as stream:
         opened = os.fstat(stream.fileno())
         if not os.path.samestat(before, opened):
             raise ValueError("Export replaced while opening")
-        data = json.load(stream)
+        limit = 1024 * 1024
+        raw = stream.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError("Export exceeds 1 MiB")
+        data = json.loads(raw.decode("utf-8-sig"))
         after = os.fstat(stream.fileno())
     if (not os.path.samestat(after, recovery.unlinked(path).lstat())
             or not os.path.samestat(parent, path.parent.stat())
@@ -434,6 +447,15 @@ def process_summary(job, state=None):
 
 
 def hook(payload, provider, state=None):
+    if not isinstance(payload, dict):
+        raise ValueError("Hook payload must be an object")
+    if not isinstance(payload.get("cwd"), str) or not payload["cwd"]:
+        raise ValueError("Hook cwd must be a nonempty string")
+    for field in ("transcript_path", "session_id"):
+        if field in payload and not isinstance(payload[field], str):
+            raise ValueError(f"Hook {field} must be a string")
+    if payload.get("transcript_path") and "session_id" not in payload:
+        raise ValueError("Hook session_id required with transcript_path")
     event = payload.get("hook_event_name")
     project = payload["cwd"]
     # Read the previous checkpoint before registering/saving the new session.
@@ -477,18 +499,20 @@ def cycle(state=None):
     state = root(state)
     errors = []
     failed_bindings = set()
-    try:
-        bindings = recovery.unlinked(state / "bindings").glob("*.json")
-    except (OSError, ValueError) as exc:
-        errors.append({"binding": "bindings", "error": type(exc).__name__})
-        bindings = ()
-    for binding in bindings:
+
+    def entries(directory, kind):
+        try:
+            yield from checked_directory(state / directory).glob("*.json")
+        except (OSError, ValueError) as exc:
+            errors.append({kind: directory, "error": type(exc).__name__})
+
+    for binding in entries("bindings", "binding"):
         try:
             save(binding, state)
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
             failed_bindings.add(binding.stem)
             errors.append({"binding": binding.stem, "error": type(exc).__name__})
-    for job in (state / "pending").glob("*.json"):
+    for job in entries("pending", "job"):
         if job.stem in failed_bindings:
             continue
         try:

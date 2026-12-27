@@ -27,6 +27,143 @@ class RecoveryTests(unittest.TestCase):
         path.write_text(json.dumps({"type": "session_meta", "payload": {"cwd": str(project or self.project), "id": "test"}}) + '\n{"partial":', encoding="utf-8")
         return path
 
+    def test_private_mkdir_concurrent_nested_creation(self):
+        target = self.state / "nested"
+        mkdir = Path.mkdir
+
+        def competing_mkdir(path, **kwargs):
+            if path == self.state:
+                mkdir(self.state, mode=0o700)
+                mkdir(target, mode=0o700)
+            mkdir(path, **kwargs)
+
+        with patch.object(Path, "mkdir", competing_mkdir):
+            self.assertEqual(recovery.private_mkdir(target), target)
+        self.assertTrue(target.is_dir())
+
+    def test_private_mkdir_rejects_existing_and_racing_files(self):
+        with self.assertRaises(NotADirectoryError):
+            recovery.private_mkdir(self.reviewed)
+        mkdir = Path.mkdir
+
+        def competing_file(path, **kwargs):
+            path.touch()
+            mkdir(path, **kwargs)
+
+        with patch.object(Path, "mkdir", competing_file), self.assertRaises(FileExistsError):
+            recovery.private_mkdir(self.state)
+
+    @unittest.skipUnless(recovery.os.name == "posix", "POSIX permissions and symlinks")
+    def test_private_mkdir_only_accepts_preexisting_directory_links(self):
+        self.project.chmod(0o755)
+        mkdir = Path.mkdir
+
+        def competing_link(path, **kwargs):
+            path.symlink_to(self.project)
+            mkdir(path, **kwargs)
+
+        target = self.state / "nested"
+        with patch.object(Path, "mkdir", competing_link), self.assertRaises(FileExistsError):
+            recovery.private_mkdir(target)
+        self.assertFalse(target.exists())
+        recovery.private_mkdir(target)
+        self.assertTrue(self.state.is_symlink())
+        self.assertEqual(self.project.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o700)
+
+    def test_invalid_cwd_skipped_and_non_string_session_normalized(self):
+        logs = self.root / ".codex" / "sessions"
+        logs.mkdir(parents=True)
+        path = logs / "rollout-test.jsonl"
+        invalid = [{"cwd": ""}, {"type": "session_meta", "payload": {"cwd": [1]}}]
+        valid = json.dumps({"cwd": str(self.project), "sessionId": 42})
+        path.write_text("".join(json.dumps(obj) + "\n" for obj in invalid) + valid, encoding="utf-8")
+        info = recovery.metadata(path)
+        self.assertEqual(info["session"], "unknown")
+        self.assertEqual(recovery.discover(self.root), [info])
+        self.assertEqual(recovery.transcript_snapshot(path, self.project), (valid, []))
+        with self.assertRaisesRegex(ValueError, "session does not match"):
+            recovery.transcript_snapshot(path, self.project, expected_session=42)
+
+    def test_invalid_cwd_after_verification_discards_tail(self):
+        path = self.root / "mixed.jsonl"
+        valid = json.dumps({"cwd": str(self.project)})
+        for record in ({"cwd": 42}, {"type": "session_meta", "payload": {"cwd": [1]}}):
+            with self.subTest(record=record):
+                path.write_text(valid + "\n" + json.dumps(record), encoding="utf-8")
+                tail, warnings = recovery.transcript_snapshot(path, self.project)
+                self.assertIsNone(tail)
+                self.assertTrue(warnings)
+
+    @unittest.skipIf(recovery.os.name == "nt", "XDG state")
+    def test_relative_xdg_state_home_is_ignored(self):
+        with patch.object(Path, "home", return_value=self.root), \
+                patch.dict(recovery.os.environ, XDG_STATE_HOME="relative"):
+            self.assertEqual(recovery.default_state(), self.root / ".local/state/AgentContinuity")
+
+    def test_windows_invalid_localappdata_uses_home(self):
+        with patch("recovery.os") as windows, patch.object(Path, "home", return_value=self.root):
+            windows.name = "nt"
+            for value in ("", "relative"):
+                windows.environ = {"LOCALAPPDATA": value}
+                self.assertEqual(recovery.default_state(), self.root / "AgentContinuity")
+
+    def test_summary_preserves_metadata_changes_during_helper(self):
+        path = self.root / "metadata.json"
+        path.write_text('{"model_status": "not_requested"}', encoding="utf-8")
+
+        def run_helper(*args, **kwargs):
+            data = json.loads(path.read_text(encoding="utf-8"))
+            data["revision"] = 2
+            path.write_text(json.dumps(data), encoding="utf-8")
+            return subprocess.CompletedProcess([], 0, "draft", "")
+
+        with patch("recovery.subprocess.run", side_effect=run_helper):
+            recovery.summarize(self.root, "fake.py", self.reviewed)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")),
+                         {"revision": 2, "model_status": "draft_created"})
+
+    def test_summary_requires_valid_metadata_before_helper(self):
+        path = self.root / "metadata.json"
+        for content in (None, "{", "[]"):
+            with self.subTest(content=content), patch("recovery.subprocess.run") as run:
+                if content is not None:
+                    path.write_text(content, encoding="utf-8")
+                with self.assertRaises((FileNotFoundError, ValueError)):
+                    recovery.summarize(self.root, "fake.py", self.reviewed)
+                run.assert_not_called()
+
+    @unittest.skipUnless(recovery.os.name == "posix", "POSIX symlinks")
+    def test_summary_rejects_linked_metadata_before_helper(self):
+        self.reviewed.write_text("{}", encoding="utf-8")
+        (self.root / "metadata.json").symlink_to(self.reviewed)
+        with patch("recovery.subprocess.run") as run, self.assertRaises(ValueError):
+            recovery.summarize(self.root, "fake.py", self.reviewed)
+        run.assert_not_called()
+
+    @unittest.skipUnless(recovery.os.name == "posix", "POSIX directory fsync")
+    def test_parent_fsync_after_replace_is_best_effort(self):
+        synced = []
+
+        def sync(fd):
+            synced.append(recovery.os.fstat(fd))
+            if len(synced) == 2:
+                self.assertEqual(self.state.read_bytes(), b"new")
+                raise OSError("directory sync unsupported")
+
+        with patch("recovery.os.fsync", side_effect=sync):
+            recovery.atomic_write_bytes(self.state, b"new")
+        self.assertEqual(len(synced), 2)
+        self.assertTrue(recovery.os.path.samestat(synced[1], self.root.stat()))
+
+    def test_select_zero_reports_range_error(self):
+        self.state.mkdir()
+        (self.state / "selection.json").write_text("[]", encoding="utf-8")
+        with patch.object(sys, "argv", ["recovery.py", "--select", "0", "--state", str(self.state)]), \
+                patch("sys.stderr", new_callable=io.StringIO) as errors, self.assertRaises(SystemExit):
+            recovery.main()
+        self.assertIn("Selection out of range", errors.getvalue())
+
     def test_non_git_without_model_preserves_existing_session(self):
         original = self.project / "SESSION.md"
         original.write_text("last verified notes", encoding="utf-8")
@@ -40,6 +177,42 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             recovery.checkpoint(self.project, self.transcript(self.root), self.state)
         self.assertFalse(self.state.exists())
+
+    def test_summary_bridge_rejects_non_object_payloads(self):
+        for data in (None, b"[]", b"null", b"1", b'"text"', b"false"):
+            request = summary_bridge.urllib.request.Request(
+                "https://api.z.ai/api/anthropic/v1/messages", data=data)
+            with self.subTest(data=data), self.assertRaisesRegex(ValueError, "payload"):
+                summary_bridge.summary_open(request, self.fail)
+
+    def test_summary_bridge_rejects_invalid_content(self):
+        request = summary_bridge.urllib.request.Request(
+            "https://api.z.ai/api/anthropic/v1/messages", data=b"{}")
+        for content in ({"text": "invalid"}, {}, 1, 0, False, None):
+            result = {"choices": [{"message": {"content": content}}]}
+            with self.subTest(content=content), self.assertRaisesRegex(ValueError, "content"):
+                summary_bridge.summary_open(request, lambda req: io.StringIO(json.dumps(result)))
+
+    def test_summary_bridge_rejects_malformed_responses(self):
+        request = summary_bridge.urllib.request.Request(
+            "https://api.z.ai/api/anthropic/v1/messages", data=b"{}")
+        for result in ([], {}, {"choices": {}}, {"choices": []}, {"choices": [None]},
+                       {"choices": [{"message": []}]}, {"choices": [{"message": {}}], "usage": None}):
+            with self.subTest(result=result), self.assertRaises(ValueError):
+                summary_bridge.summary_open(request, lambda req: io.StringIO(json.dumps(result)))
+
+    def test_summary_bridge_joins_text_parts_without_authorization(self):
+        request = summary_bridge.urllib.request.Request(
+            "https://api.z.ai/api/anthropic/v1/messages", data=b"{}")
+        parts = [{"type": "text", "text": "first "}, {"type": "reasoning", "text": "private"},
+                 {"type": "text", "text": "second"}]
+
+        def opener(converted):
+            self.assertFalse(converted.has_header("Authorization"))
+            return io.StringIO(json.dumps({"choices": [{"message": {"content": parts}}]}))
+
+        with summary_bridge.summary_open(request, opener) as response:
+            self.assertEqual(json.load(response)["content"], [{"type": "text", "text": "first second"}])
 
     def test_summary_bridge_preserves_reviewed_content_and_omits_reasoning(self):
         content = "ONLY_REVIEWED_SYNTHETIC_FIELDS"
@@ -57,6 +230,7 @@ class RecoveryTests(unittest.TestCase):
             data = json.load(response)
         payload = json.loads(observed[0].data)
         self.assertEqual(observed[0].full_url, "https://api.z.ai/api/coding/paas/v4/chat/completions")
+        self.assertEqual(observed[0].get_header("Authorization"), "Bearer SYNTHETIC_TEST_KEY")
         self.assertEqual(payload["messages"][0]["content"], content)
         self.assertEqual(payload["reasoning_effort"], "low")
         self.assertEqual(payload["max_tokens"], 3000)

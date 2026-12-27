@@ -25,7 +25,21 @@ def install(path, events, provider, backup_root):
         # leave the real config untouched; make the user resolve it first.
         raise ValueError("Hook config is a symbolic link; refusing to replace it: " + str(path))
     original = path.read_bytes() if path.exists() else None
-    data = json.loads(original.decode("utf-8-sig")) if original is not None else {}
+    try:
+        data = json.loads(original.decode("utf-8-sig")) if original is not None else {}
+    except ValueError as exc:
+        raise ValueError(f"Invalid JSON in {path}: {exc}") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("hooks", {}), dict):
+        raise ValueError(f"Config and hooks must be objects in {path}")
+    for event, groups in data.get("hooks", {}).items():
+        if not isinstance(groups, list):
+            raise ValueError(f"{event} must be a list in {path}")
+        for group in groups:
+            if not isinstance(group, dict):
+                raise ValueError(f"{event} group must be an object in {path}")
+            handlers = group.get("hooks", [])
+            if not isinstance(handlers, list) or not all(isinstance(h, dict) for h in handlers):
+                raise ValueError(f"{event} hooks must be a list of objects in {path}")
     hooks = data.setdefault("hooks", {})
     arguments = [os.path.abspath(sys.executable), str(Path(__file__).resolve().with_name("continuity.py")),
                  "hook", "--provider", provider]
