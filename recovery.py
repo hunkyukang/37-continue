@@ -1,7 +1,7 @@
 """Local-first recovery. No model or network is required to save a checkpoint."""
 import argparse
 from collections import deque
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import errno
@@ -689,7 +689,15 @@ def summarize(folder, helper, reviewed_input, timeout=120):
     return status
 
 
+def configure_output_streams():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            with suppress(OSError, ValueError):
+                stream.reconfigure(encoding="utf-8", errors="replace")
+
+
 def main():
+    configure_output_streams()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", type=Path)
     parser.add_argument("--transcript", type=Path)
@@ -746,6 +754,4 @@ def main():
 
 
 if __name__ == "__main__":
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     main()

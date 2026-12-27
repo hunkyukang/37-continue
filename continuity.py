@@ -645,6 +645,7 @@ def cycle(state=None):
 
 
 def main():
+    recovery.configure_output_streams()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("hook", "register", "save", "latest", "status", "watch", "approve-export", "summarize"))
     parser.add_argument("--project", type=Path)
@@ -702,9 +703,6 @@ def main():
 
 
 if __name__ == "__main__":
-    for stream in (sys.stdout, sys.stderr):
-        if stream and hasattr(stream, "reconfigure"):
-            stream.reconfigure(encoding="utf-8", errors="replace")
     try:
         main()
     except Exception as exc:

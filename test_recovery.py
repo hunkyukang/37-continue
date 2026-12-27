@@ -389,6 +389,18 @@ class RecoveryTests(unittest.TestCase):
         self.assertNotIn("PRIVATE_RAW_LOG", run.call_args.kwargs["input"])
         self.assertIn("Synthetic reviewed", run.call_args.kwargs["input"])
 
+    def test_select_writes_korean_path_as_utf8_on_cp1252_stdout(self):
+        self.state.mkdir()
+        choices = [{"project": str(self.project), "transcript": str(self.transcript())}]
+        (self.state / "selection.json").write_text(json.dumps(choices), encoding="utf-8")
+        output = io.BytesIO()
+        argv = ["recovery.py", "--select", "1", "--state", str(self.state)]
+        with io.TextIOWrapper(output, encoding="cp1252") as stdout:
+            with patch.object(sys, "argv", argv), patch.object(sys, "stdout", stdout):
+                recovery.main()
+            stdout.flush()
+            self.assertIn(f"Selected: {self.project}", output.getvalue().decode("utf-8"))
+
     def test_selection_uses_saved_snapshot_not_live_order(self):
         self.state.mkdir()
         transcript = self.transcript()
