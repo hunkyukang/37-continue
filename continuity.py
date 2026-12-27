@@ -12,6 +12,7 @@ import sys
 import time
 
 import recovery
+import usage
 from recovery import checked_checkpoint, lock
 
 
@@ -190,6 +191,10 @@ def status(state=None, project=None):
                   total_bytes=0, checkpoints=0, checkpoint_bytes=0, pending_terminal=0,
                   config_backups=0, summary_artifacts=0)
     report.update({name.replace("-", "_"): 0 for name in records})
+    report.update(usage_records=0, usage_provider=None, usage_updated_at=None,
+                  context_percent=None, quota_percent=None, **usage.thresholds())
+    report.update(handoff_records=0, handoff_phase=None, handoff_reason=None)
+    latest_handoff = -1
     selected = None
     if project is not None:
         selected = project_key(project)
@@ -202,6 +207,22 @@ def status(state=None, project=None):
             continue
         bucket, name = parts[:2]
         if len(parts) == 2:
+            if regular and bucket == "usage" and name.endswith(".json"):
+                # Count all usage files, including tombstones. Only valid samples compete for latest.
+                report["usage_records"] += 1
+                with suppress(OSError, ValueError, TypeError, RecursionError):
+                    snapshot = usage.summary(read(recovery.unlinked(path)))
+                    previous = report["usage_updated_at"]
+                    if previous is None or snapshot["usage_updated_at"] > previous:
+                        report.update(snapshot)
+            if regular and bucket == "handoff" and name.endswith(".json"):
+                report["handoff_records"] += 1
+                with suppress(OSError, ValueError, TypeError, RecursionError):
+                    handoff = read(recovery.unlinked(path))
+                    changed = usage.handoff_time(handoff)
+                    if changed > latest_handoff:
+                        latest_handoff = changed
+                        report.update(handoff_phase=handoff["phase"], handoff_reason=handoff["reason"])
             if directory and bucket == "config-backups":
                 report["config_backups"] += 1
             if regular and bucket in records and name.endswith(records[bucket]):
@@ -555,6 +576,32 @@ def process_summary(job, state=None):
     return status
 
 
+def _hook_usage(payload, binding, state):
+    provider = binding["provider"]
+    session = payload["session_id"]
+    project = binding["project"]
+    if provider == "openai":
+        record = usage.parse_codex_transcript(binding["transcript"])
+        record["session"] = record["session"] or session
+        record["project"] = record["project"] or payload["cwd"]
+        if record["session"] != session or Path(record["project"]).resolve() != Path(project):
+            return
+        usage.record_usage(state, record)
+    elif provider == "unknown" and not usage.claude_disabled(payload, os.environ):
+        record = usage.fresh_claude_usage(state, session)
+    else:
+        return
+
+    if payload["hook_event_name"] != "Stop" or record is None:
+        return
+    result = usage.evaluate_handoff(state, record, project, payload.get("stop_hook_active") is True)
+    if result["action"] == "block":
+        print(json.dumps({"decision": "block", "reason": result["reason"]}))
+    elif result["action"] == "ready":
+        print(json.dumps({"systemMessage": "Continue: SESSION.md updated; clear-ready. You may /clear; "
+                                           "the next session will be pointed at the handoff notes."}))
+
+
 def hook(payload, provider, state=None):
     if not isinstance(payload, dict):
         raise ValueError("Hook payload must be an object")
@@ -602,6 +649,9 @@ def hook(payload, provider, state=None):
     path = register(project, transcript, payload["session_id"], provider, state, lock_timeout=10)
     if event in ("Stop", "PreCompact", "StopFailure"):
         save(path, state, force=event == "StopFailure", lock_timeout=10)
+        # A broken usage snapshot must never turn a successful save into a hook failure.
+        with suppress(Exception):
+            _hook_usage(payload, read(recovery.unlinked(path)), path.parent.parent)
 
 
 def cycle(state=None):
