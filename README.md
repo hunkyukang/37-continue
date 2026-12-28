@@ -34,7 +34,7 @@ python install_hooks.py
 All three clients save a local checkpoint on `Stop`. On `SessionStart`, the next session gets the path to the project's latest checkpoint notes.
 
 - **Codex and Claude Code** also save on `PreCompact`. At 80% context or 90% token usage, the hook asks the agent once to write up `SESSION.md` before you run `/clear` yourself. In Codex, review and trust the hooks via `/hooks` before using them.
-- **Antigravity CLI** uses the `37-continue` group in `~/.gemini/config/hooks.json`. Its [hooks](https://antigravity.google/docs/hooks/) have no `PreCompact` equivalent or `StopFailure` event. The payloads provide no documented token or context readings, so 37_continue skips usage detection and threshold prompts. After saving, the hook allows the agent to stop.
+- **Antigravity CLI** uses the `37-continue` group in `~/.gemini/config/hooks.json`. Its [hooks](https://antigravity.google/docs/hooks/) have no `PreCompact` equivalent or `StopFailure` event. The status line supplies context and quota readings because hook payloads omit usage. At 80% context or 90% quota usage, the Stop hook asks the agent once to update `SESSION.md`.
 
 ```sh
 python recovery.py --project <project path> --transcript <transcript path>
@@ -54,7 +54,7 @@ python continuity.py latest --project <project path>
 | Windows | Partial: core paths and CI pass, fresh hook/scheduled-task installation on a clean machine is **not yet verified** |
 | macOS | **Unverified** (POSIX paths, never tested) |
 
-What it deliberately does **not** do: no auto-resume, no killing or restarting sessions, no keeping the machine awake, no raw-log auto-upload. Usage detection covers Claude Code and Codex only; Claude Code routed through GLM/z.ai or other non-Anthropic hosts is excluded.
+What it deliberately does **not** do: no auto-resume, no killing or restarting sessions, no keeping the machine awake, no raw-log auto-upload. Usage detection excludes Claude Code routed through GLM/z.ai or other non-Anthropic hosts.
 
 ## Goal mode / Ralph loop vs 37_continue
 
@@ -73,17 +73,18 @@ Use them together: let goal mode or a Ralph loop drive, and let 37_continue catc
 
 ## Usage detection and handoff
 
-Run `python install_hooks.py` to merge hooks and back up existing settings before changes. In Codex and Claude Code, the `Stop` hook checks two thresholds after saving a checkpoint.
+Run `python install_hooks.py` to merge hooks and back up existing settings before changes. In all three clients, the `Stop` hook checks two thresholds after saving a checkpoint.
 
 | Case | Trigger | Environment variable | Default |
 | --- | --- | --- | --- |
 | 1. Context | Context window usage reaches the threshold | `CONTINUE_CONTEXT_THRESHOLD_PERCENT` | 80% |
-| 2. Token usage | The highest usage across known token-usage windows reaches the threshold | `CONTINUE_QUOTA_THRESHOLD_PERCENT` | 90% |
+| 2. Token usage or quota | The highest usage across token windows (Codex and Claude Code) or enabled quota buckets reporting `remaining_fraction` (Antigravity CLI) reaches the threshold | `CONTINUE_QUOTA_THRESHOLD_PERCENT` | 90% |
 
-Set either variable to a number greater than 0 and at most 100. An invalid value disables only that threshold. Token usage takes priority if both thresholds are reached.
+Set either variable to a number greater than 0 and at most 100. An invalid value disables only that threshold. Token usage or quota takes priority if both thresholds are reached.
 
-At each threshold crossing, the hook asks the agent once to record the current state, decisions, acceptance criteria, open issues and next steps in the project's `SESSION.md`, then stop. Once both readings are known and usage is more than 10 percentage points below each enabled threshold, a later crossing can trigger another instruction in the same session. When a later `Stop` detects a change in the file's contents, it sends one `clear-ready` notice. **Review the notes and run `/clear` manually.** The tool never clears a session, restarts a client or kills a process automatically.
+At each threshold crossing, the hook asks the agent once to record the current state, decisions, acceptance criteria, open issues and next steps in the project's `SESSION.md`, then stop. Once both readings are known and usage is more than 10 percentage points below each enabled threshold, a later crossing can trigger another instruction in the same session. In Codex and Claude Code, when a later `Stop` detects a change in the file's contents, it sends one `clear-ready` notice. **Review the notes and run `/clear` manually.** The tool never clears a session, restarts a client or kills a process automatically.
 
+- **Antigravity CLI** reads `statusline.py --provider antigravity` through `statusLine` in `~/.gemini/antigravity-cli/settings.json`. The installer sets `stack_with_default` to `true`. If you already have a different custom status line, the installer preserves it. To enable detection, manually set `statusLine` to the JSON object printed in the warning. Only readings from the same session and project within the last 30 minutes count. Quota detection ignores buckets that report only `remaining_amount`. The hook returns `continue` with the handoff request once and returns `stop` when `continuationActive` is true.
 - **Claude Code** usage detection requires `statusline.py`. The installer adds a missing `statusLine` in `~/.claude/settings.json` or updates the path for its own command. It preserves other status lines, including commands pointing to a previous installation path. To switch manually, set `statusLine` to the JSON object printed in the installer warning, which includes the exact command. Detection excludes Claude Code using GLM models or routed through z.ai or other non-Anthropic hosts.
 - **Codex** reads `token_count` events near the end of the transcript. The format is unofficial. Readings that cannot be parsed remain unknown and cannot trigger a handoff.
 - Run `python continuity.py status` to see the latest usage, active thresholds, handoff phase and reason.
@@ -104,7 +105,7 @@ At each threshold crossing, the hook asks the agent once to record the current s
 | `recovery.py` | Checkpoint save/list/select, optional GLM summary |
 | `continuity.py` | Session register/save/latest handoff, hook entry point, export approval |
 | `usage.py` | Parses usage, checks thresholds and tracks handoff progress |
-| `statusline.py` | Displays and records Claude Code usage locally |
+| `statusline.py` | Displays and records Claude Code and Antigravity CLI usage locally |
 | `install_hooks.py` | Merges hooks without replacing existing handlers (with backup) |
 | `summary_bridge.py` | API format bridge for the summary helper |
 | `test_recovery.py`, `test_continuity.py`, `test_usage.py` | Regression tests |
@@ -141,7 +142,7 @@ At each threshold crossing, the hook asks the agent once to record the current s
 ## Verification status
 
 - GitHub Actions CI runs the test suite on Ubuntu and Windows with Python 3.10 and 3.13.
-- `python3 -m unittest test_recovery test_continuity test_usage`: 193 tests on Linux, 188 passed, 5 skipped (Windows-only tests and tests requiring `pwsh`). The temporary directory must be outside Git worktrees.
+- `python3 -m unittest test_recovery test_continuity test_usage`: 201 tests on Linux, 196 passed, 5 skipped (Windows-only tests and tests requiring `pwsh`). The temporary directory must be outside Git worktrees.
 - Verified end to end in a clean temporary home: hook install, SessionStart/Stop hooks, checkpoint save, and previous-checkpoint surfacing in a new session (2026-12-15).
 - Verified on Linux with the real Codex client (codex-cli 0.177.3, 2026-12-15): the Stop hook created a checkpoint and the next session's SessionStart hook injected the previous checkpoint path into context. Codex hook trust approval is required; before approval, hooks silently did not run under non-interactive `codex exec`. Review and approve them via `/hooks` in an interactive session.
 - Fresh hook/scheduled-task installation on a clean Windows machine is not yet verified.

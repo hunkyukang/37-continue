@@ -34,7 +34,7 @@ python install_hooks.py
 세 클라이언트 모두 `Stop` 훅이 로컬 체크포인트를 저장한다. 다음 세션이 시작되면 `SessionStart` 훅이 해당 프로젝트의 최신 체크포인트에 있는 인수인계 문서 경로를 알려 준다.
 
 - **Codex와 Claude Code**는 `PreCompact`에서도 체크포인트를 저장한다. 컨텍스트 사용률이 80% 또는 토큰 사용률이 90%에 이르면 에이전트에게 `SESSION.md` 정리를 한 번 요청한다. 사용자가 내용을 확인하고 직접 `/clear`를 실행한다. Codex에서는 먼저 `/hooks`에서 훅을 검토하고 신뢰 승인을 해야 한다.
-- **Antigravity CLI**는 `~/.gemini/config/hooks.json`의 `37-continue` 그룹을 사용한다. [지원하는 훅](https://antigravity.google/docs/hooks/) 중에는 `PreCompact`에 해당하는 이벤트와 `StopFailure`가 없다. 공식 훅 입력 사양에 토큰·컨텍스트 사용량 정보가 없어 사용량 감지와 임계값 알림을 지원하지 않는다. 저장을 마치면 에이전트가 그대로 멈출 수 있다.
+- **Antigravity CLI**는 `~/.gemini/config/hooks.json`의 `37-continue` 그룹을 사용한다. [지원하는 훅](https://antigravity.google/docs/hooks/) 중에는 `PreCompact`에 해당하는 이벤트와 `StopFailure`가 없다. 훅 입력에는 사용량 정보가 없어 상태 줄에서 컨텍스트와 할당량(quota) 사용률을 읽는다. 컨텍스트 사용률이 80% 또는 할당량 사용률이 90%에 이르면 `Stop` 훅이 에이전트에게 `SESSION.md` 정리를 한 번 요청한다.
 
 ```sh
 # 체크포인트 저장
@@ -62,7 +62,7 @@ python continuity.py latest --project <프로젝트 경로>
 | Windows | 부분 지원: 코어 경로와 CI는 통과하지만 깨끗한 환경에서 훅·예약 작업 신규 설치는 **아직 미검증** |
 | macOS | **미검증** (POSIX 경로, 확인한 적 없음) |
 
-의도적으로 하지 않는 것: 자동 resume, 세션 강제 종료·재시작, 절전 방지, 원문 로그 자동 업로드. 사용량 감지는 Claude Code와 Codex만 대상이며, GLM/z.ai 등 Anthropic 이외 서버로 연결한 Claude Code는 제외한다.
+의도적으로 하지 않는 것: 자동 resume, 세션 강제 종료·재시작, 절전 방지, 원문 로그 자동 업로드. GLM/z.ai 등 Anthropic 이외 서버로 연결한 Claude Code는 사용량 감지 대상에서 제외한다.
 
 ## goal mode·랄프루프와의 역할 분담
 
@@ -81,17 +81,18 @@ python continuity.py latest --project <프로젝트 경로>
 
 ## 사용량 감지와 인수인계
 
-Codex와 Claude Code에서는 `Stop` 훅이 체크포인트를 저장한 뒤 두 가지 기준을 확인한다.
+세 도구 모두 `Stop` 훅이 체크포인트를 저장한 뒤 두 가지 기준을 확인한다.
 
 | 경우 | 인수인계 조건 | 환경 변수 | 기본값 |
 | --- | --- | --- | --- |
 | 1. 컨텍스트 | 컨텍스트 창 사용률이 기준 이상 | `CONTINUE_CONTEXT_THRESHOLD_PERCENT` | 80% |
-| 2. 토큰 사용량 | 확인 가능한 기간별 토큰 사용량 중 가장 높은 사용률이 기준 이상 | `CONTINUE_QUOTA_THRESHOLD_PERCENT` | 90% |
+| 2. 토큰 또는 할당량 사용률 | Codex와 Claude Code의 기간별 토큰 사용률 또는 Antigravity CLI에서 `remaining_fraction`을 보고하는 활성 할당량 버킷별 사용률 중 최댓값이 기준 이상 | `CONTINUE_QUOTA_THRESHOLD_PERCENT` | 90% |
 
-환경 변수에는 0보다 크고 100 이하인 숫자를 넣는다. 잘못된 값은 해당 기준만 비활성화한다. 두 조건을 동시에 충족하면 토큰 사용량을 우선한다.
+환경 변수에는 0보다 크고 100 이하인 숫자를 넣는다. 잘못된 값은 해당 기준만 비활성화한다. 두 조건을 동시에 충족하면 토큰 또는 할당량 사용률을 우선한다.
 
-사용률이 기준에 도달할 때마다 에이전트에게 현재 상태, 결정 사항, 수용 기준, 미해결 사항과 다음 단계를 프로젝트의 `SESSION.md`에 기록하고 작업을 멈추라고 한 번 지시한다. 두 사용률을 모두 확인할 수 있고 활성화된 각 기준보다 사용률이 10%포인트 넘게 낮아지면, 같은 세션에서도 다음에 기준에 도달할 때 다시 지시할 수 있다. 이후 `Stop` 훅이 파일 내용의 변화를 감지하면 `clear-ready` 알림을 한 번 보낸다. **기록을 확인한 뒤 사용자가 직접 `/clear`를 실행한다.** 도구가 자동으로 세션을 초기화하거나 클라이언트를 재시작하거나 프로세스를 종료하지 않는다.
+사용률이 기준에 도달할 때마다 에이전트에게 현재 상태, 결정 사항, 수용 기준, 미해결 사항과 다음 단계를 프로젝트의 `SESSION.md`에 기록하고 작업을 멈추라고 한 번 지시한다. 두 사용률을 모두 확인할 수 있고 활성화된 각 기준보다 사용률이 10%포인트 넘게 낮아지면, 같은 세션에서도 다음에 기준에 도달할 때 다시 지시할 수 있다. Codex와 Claude Code에서는 이후 `Stop` 훅이 파일 내용의 변화를 감지하면 `clear-ready` 알림을 한 번 보낸다. **기록을 확인한 뒤 사용자가 직접 `/clear`를 실행한다.** 도구가 자동으로 세션을 초기화하거나 클라이언트를 재시작하거나 프로세스를 종료하지 않는다.
 
+- **Antigravity CLI**는 `~/.gemini/antigravity-cli/settings.json`의 `statusLine`에서 `statusline.py --provider antigravity`를 실행한다. 설치 프로그램은 `stack_with_default`를 `true`로 설정한다. 기존에 다른 사용자 지정 상태 줄이 있으면 그대로 보존하므로, 감지를 활성화하려면 설치 경고에 표시된 JSON 객체를 `statusLine` 값으로 직접 설정한다. 같은 세션과 프로젝트에서 최근 30분 안에 기록한 사용량만 확인한다. 할당량 감지 시 `remaining_amount`만 보고하는 버킷은 제외한다. 인수인계가 필요하면 훅이 정리 요청과 함께 `continue`를 한 번 반환하고, `continuationActive`가 참이면 `stop`을 반환한다.
 - **Claude Code** 사용량 감지에는 `statusline.py`가 필요하다. 설치 프로그램은 `~/.claude/settings.json`에 `statusLine`이 없으면 추가하고 이 도구의 기존 명령이면 경로를 갱신한다. 이전 설치 경로를 가리키는 명령을 포함해 다른 상태 줄은 보존한다. 직접 전환하려면 설치 경고에 표시된 정확한 명령이 담긴 JSON 객체를 `statusLine` 값으로 설정한다. GLM 모델이나 z.ai 등 Anthropic 이외의 서버로 연결한 Claude Code는 감지 대상에서 제외한다.
 - **Codex**는 전사문 끝부분의 비공식 `token_count` 형식을 읽는다. 해석할 수 없는 사용량은 미상(`unknown`)으로 처리하며 해당 값으로 인수인계를 시작하지 않는다.
 - `python continuity.py status`로 최근 사용률, 적용 중인 기준, 인수인계 단계와 사유를 확인한다.
@@ -112,7 +113,7 @@ Codex와 Claude Code에서는 `Stop` 훅이 체크포인트를 저장한 뒤 두
 | `recovery.py` | 체크포인트 저장·목록·선택, 선택적 GLM 요약 연동 |
 | `continuity.py` | 세션 등록·저장·최신 인수인계 조회, 훅 진입점, export 승인·요약 |
 | `usage.py` | 사용량 분석, 임계값 확인, 인수인계 단계 관리 |
-| `statusline.py` | Claude Code 상태 줄에 사용량을 표시하고 로컬에 저장 |
+| `statusline.py` | Claude Code와 Antigravity CLI 상태 줄에 사용량을 표시하고 로컬에 저장 |
 | `install_hooks.py` | 기존 핸들러를 교체하지 않고 훅을 병합 설치 (백업 포함) |
 | `summary_bridge.py` | 요약 헬퍼의 API 형식 변환 브리지 |
 | `test_recovery.py`, `test_continuity.py`, `test_usage.py` | 회귀 테스트 |
@@ -148,7 +149,7 @@ Codex와 Claude Code에서는 `Stop` 훅이 체크포인트를 저장한 뒤 두
 ## 검증 상태
 
 - GitHub Actions CI는 Ubuntu와 Windows에서 Python 3.10 및 3.13으로 테스트를 실행한다.
-- `python3 -m unittest test_recovery test_continuity test_usage`: Linux에서 193개 실행, 188개 통과, 5개 스킵(Windows 전용 및 `pwsh` 필요 테스트). 임시 디렉터리는 Git 작업 트리 밖에 있어야 한다.
+- `python3 -m unittest test_recovery test_continuity test_usage`: Linux에서 201개 실행, 196개 통과, 5개 스킵(Windows 전용 및 `pwsh` 필요 테스트). 임시 디렉터리는 Git 작업 트리 밖에 있어야 한다.
 - 깨끗한 임시 홈에서 훅 설치 → SessionStart/Stop 훅 → 체크포인트 저장 → 새 세션 복구 안내까지 실제 흐름을 확인했다(2026-12-15).
 - Linux에서 실제 Codex 클라이언트(codex-cli 0.177.3)가 훅을 실행하는 것을 확인했다(2026-12-15): Stop 훅이 체크포인트를 만들고, 다음 새 세션 SessionStart 훅이 이전 체크포인트 경로를 컨텍스트에 주입했다. 단, Codex 훅 신뢰 승인이 필요하다. 신뢰 승인 전에는 비대화형 `codex exec`에서 훅이 조용히 실행되지 않았다. 대화형 세션의 `/hooks`에서 검토·승인하라.
 - 훅·예약 작업 신규 설치 경로는 깨끗한 Windows 환경에서 아직 검증되지 않았다.

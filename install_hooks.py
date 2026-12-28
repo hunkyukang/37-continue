@@ -43,10 +43,12 @@ def install(path, events, provider, backup_root, warnings=None):
     arguments = [os.path.abspath(sys.executable), str(Path(__file__).resolve().with_name("continuity.py")),
                  "hook", "--provider", provider]
     command = shell_command(arguments)
-    if provider == "antigravity":
+    if path.name == "settings.json" and provider in ("unknown", "antigravity"):
+        merge_statusline(data, path, provider, warnings)
+    if provider != "antigravity":
+        merge_client_hooks(data, path, events, provider, arguments, command)
+    elif path.name != "settings.json":
         merge_antigravity(data, path, events, command)
-    else:
-        merge_client_hooks(data, path, events, provider, arguments, command, warnings)
     updated = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
     if original is not None and json.loads(original.decode("utf-8-sig")) == data:
         return False
@@ -76,7 +78,32 @@ def merge_antigravity(data, path, events, command):
             handlers.append({"type": "command", "command": command, "timeout": 60})
 
 
-def merge_client_hooks(data, path, events, provider, arguments, command, warnings):
+def merge_statusline(data, path, provider, warnings):
+    if not isinstance(data, dict):
+        raise ValueError(f"Settings must be an object in {path}")
+    script = Path(__file__).resolve().with_name("statusline.py")
+    status_args = [os.path.abspath(sys.executable), str(script)]
+    client = "Claude Code"
+    if provider == "antigravity":
+        client = "Antigravity CLI"
+        status_args.extend(["--provider", provider])
+    status = {"type": "command", "command": shell_command(status_args)}
+    if provider == "antigravity":
+        status["stack_with_default"] = True
+    recognized = (status["command"], subprocess.list2cmdline(status_args))
+    existing = data.get("statusLine")
+    if "statusLine" not in data:
+        data["statusLine"] = status
+    elif (isinstance(existing, dict) and existing.get("type") == "command"
+          and existing.get("command") in recognized):
+        existing.update(status)
+    elif warnings is not None:
+        warnings.append(f"Warning: preserved existing statusLine in {path}. "
+                        f"{client} usage detection requires the 37_continue status line. "
+                        f"To enable it manually, set statusLine to {json.dumps(status)}")
+
+
+def merge_client_hooks(data, path, events, provider, arguments, command):
     if not isinstance(data, dict) or not isinstance(data.get("hooks", {}), dict):
         raise ValueError(f"Config and hooks must be objects in {path}")
     for event, groups in data.get("hooks", {}).items():
@@ -89,21 +116,6 @@ def merge_client_hooks(data, path, events, provider, arguments, command, warning
             if not isinstance(handlers, list) or not all(isinstance(h, dict) for h in handlers):
                 raise ValueError(f"{event} hooks must be a list of objects in {path}")
     hooks = data.setdefault("hooks", {})
-    if provider == "unknown" and path.name == "settings.json":
-        script = Path(__file__).resolve().with_name("statusline.py")
-        status_args = [arguments[0], str(script)]
-        status = {"type": "command", "command": shell_command(status_args)}
-        recognized = (status["command"], subprocess.list2cmdline(status_args))
-        existing = data.get("statusLine")
-        if "statusLine" not in data:
-            data["statusLine"] = status
-        elif (isinstance(existing, dict) and existing.get("type") == "command"
-              and existing.get("command") in recognized):
-            existing.update(status)
-        elif warnings is not None:
-            warnings.append(f"Warning: preserved existing statusLine in {path}. "
-                            "Claude Code usage detection requires the 37_continue status line. "
-                            f"To enable it manually, set statusLine to {json.dumps(status)}")
     legacy = subprocess.list2cmdline(arguments)
     portable = f'"python.exe" "continuity.py" hook --provider {provider}'
     for event in events:
@@ -156,6 +168,7 @@ def main():
             "unknown", backup, warnings=warnings)
     install(Path.home() / ".gemini/config/hooks.json", ("SessionStart", "Stop"),
             "antigravity", backup)
+    install(Path.home() / ".gemini/antigravity-cli/settings.json", (), "antigravity", backup, warnings)
     for warning in warnings:
         print(warning, file=sys.stderr)
     trim_config_backups(backup.parent)

@@ -149,11 +149,61 @@ class UsageTests(unittest.TestCase):
             os.environ.update(CONTINUE_QUOTA_THRESHOLD_PERCENT="bad", CONTINUE_CONTEXT_THRESHOLD_PERCENT="82.5")
             self.assertEqual(usage.thresholds(), dict(context_threshold_percent=82.5, quota_threshold_percent=None))
 
-    def statusline(self, data):
+    def test_antigravity_buckets_and_context(self):
+        payload = dict(self.payload, quota={
+            "daily": dict(remaining_fraction=0.1, reset_time="1970-01-01T01:01:00+01:00"),
+            "full": dict(remaining_fraction=1, reset_time="bad"),
+            "disabled": dict(disabled=True, remaining_fraction=0),
+            "amount": dict(remaining_amount=2)})
+        record = usage.parse_antigravity_statusline(payload)
+        self.assertEqual(record, dict(provider="antigravity", source="antigravity_statusline",
+                                     project=payload["cwd"], session="s", context_percent=12.5,
+                                     quota_windows={"daily": dict(used_percent=90, resets_at=60),
+                                                    "full": dict(used_percent=0, resets_at=None)}))
+        del payload["context_window"]["used_percentage"]
+        self.assertEqual(usage.parse_antigravity_statusline(payload)["context_percent"], 50)
+
+    def test_antigravity_bucket_ids(self):
+        valid = ("0", "Az_-" * 16)
+        invalid = (None, 1, "", "a" * 65, "a b", "a/b", "a.b", "a\n", "한")
+        quota = {name: dict(remaining_fraction=0) for name in valid + invalid}
+        record = usage.parse_antigravity_statusline(dict(quota=quota))
+        self.assertEqual(set(record["quota_windows"]), set(valid))
+
+    def test_antigravity_used_percent_rounding(self):
+        for remaining, expected in ((0.55, 45.0), (0.123456784, 87.654322)):
+            record = usage.parse_antigravity_statusline(dict(quota={"day": dict(remaining_fraction=remaining)}))
+            self.assertEqual(record["quota_windows"]["day"]["used_percent"], expected)
+
+    def test_antigravity_malformed(self):
+        for value in (None, True, [], {}, "0", -1, 101, float("nan"), float("inf")):
+            record = usage.parse_antigravity_statusline(dict(
+                context_window=dict(used_percentage=value), quota={"bad": dict(remaining_fraction=value),
+                                                                  "other": [], "large": dict(remaining_fraction=1.1)}))
+            self.assertIsNone(record["context_percent"])
+            self.assertEqual(record["quota_windows"], {})
+            self.assertIsNone(usage.parse_antigravity_statusline(value)["session"])
+
+    def test_antigravity_statusline(self):
+        payload = dict(session_id="cli", conversation_id="s", cwd=str(self.base), email="secret@example.org",
+                       context_window=dict(used_percentage=80),
+                       quota={"hour": dict(remaining_fraction=0, reset_time="1970-01-01T00:01:00Z",
+                                           extra="secret"),
+                              "secret@example.org": dict(remaining_fraction=0)})
+        line = self.statusline(json.dumps(payload).encode(), "--provider", "antigravity")
+        self.assertEqual(line, b"context 80% | quota 100%")
+        state = self.base / "AgentContinuity"
+        record = usage.fresh_statusline_usage(state, "s", "antigravity")
+        self.assertEqual(record["quota_windows"]["hour"]["resets_at"], 60)
+        self.assertNotIn("secret", json.dumps(record))
+        self.assertEqual(usage.fresh_statusline_usage(state, "cli", "antigravity")["context_percent"], 80)
+        self.assertIsNone(usage.fresh_claude_usage(state, "s"))
+
+    def statusline(self, data, *args):
         env = dict(os.environ, HOME=str(self.base), USERPROFILE=str(self.base),
                    XDG_STATE_HOME=str(self.base), LOCALAPPDATA=str(self.base))
         env.pop("ANTHROPIC_BASE_URL", None)
-        result = subprocess.run([sys.executable, str(Path(__file__).with_name("statusline.py"))],
+        result = subprocess.run([sys.executable, str(Path(__file__).with_name("statusline.py")), *args],
                                 input=data, capture_output=True, env=env, check=True)
         self.assertEqual(len(result.stdout.splitlines()), 1)
         return result.stdout.strip()

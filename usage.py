@@ -1,6 +1,7 @@
-"""Local usage snapshots. Both clients use used_percent in stored quota windows."""
+"""Local usage snapshots. All clients use used_percent in stored quota windows."""
 from collections.abc import Mapping
 from contextlib import suppress
+from datetime import datetime, timezone
 import hashlib
 import io
 import json
@@ -70,20 +71,51 @@ def claude_disabled(payload, env):
             or any(isinstance(name, str) and "glm" in name.lower() for name in names))
 
 
+def _statusline_context(data):
+    context = _object(data.get("context_window"))
+    percent = _percent(context.get("used_percentage"))
+    if percent is None:
+        percent = _ratio(context.get("total_input_tokens"), context.get("context_window_size"))
+    return percent
+
+
 def parse_claude_statusline(payload, env):
     data = _object(payload)
     if claude_disabled(data, env):
         return dict(disabled=True, session=_text(data.get("session_id")))
 
-    context = _object(data.get("context_window"))
-    percent = _percent(context.get("used_percentage"))
-    if percent is None:
-        percent = _ratio(context.get("total_input_tokens"), context.get("context_window_size"))
     workspace = _object(data.get("workspace"))
     return dict(provider="anthropic", source="claude_statusline", session=_text(data.get("session_id")),
                 project=_text(data.get("cwd")) or _text(workspace.get("current_dir")),
-                context_percent=percent,
+                context_percent=_statusline_context(data),
                 quota_windows=_windows(data.get("rate_limits"), ("five_hour", "seven_day"), "used_percentage"))
+
+
+def _reset_epoch(value):
+    if _text(value):
+        with suppress(ValueError, OverflowError, OSError):
+            reset = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if reset.tzinfo is None:
+                reset = reset.replace(tzinfo=timezone.utc)
+            return reset.timestamp()
+
+
+def parse_antigravity_statusline(payload):
+    data = _object(payload)
+    windows = {}
+    for name, bucket in _object(data.get("quota")).items():
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
+            continue
+        bucket = _object(bucket)
+        remaining = _number(bucket.get("remaining_fraction"))
+        if bucket.get("disabled", False) is not False or remaining is None or remaining > 1:
+            continue
+        windows[name] = dict(used_percent=round(100 - remaining * 100, 6),
+                             resets_at=_reset_epoch(bucket.get("reset_time")))
+    return dict(provider="antigravity", source="antigravity_statusline",
+                session=_text(data.get("session_id")) or _text(data.get("conversation_id")),
+                project=_text(data.get("cwd")), context_percent=_statusline_context(data),
+                quota_windows=windows)
 
 
 def _tail_events(path):
@@ -209,12 +241,17 @@ def _read_record(path):
 
 
 def fresh_claude_usage(state, session):
+    return fresh_statusline_usage(state, session, "anthropic")
+
+
+def fresh_statusline_usage(state, session, provider):
+    source = {"anthropic": "claude_statusline", "antigravity": "antigravity_statusline"}[provider]
     try:
         record = _read_record(_session_path(state, "usage", session))
     except FileNotFoundError:
         return None
-    if (not record.get("disabled") and record.get("session") == session and record.get("provider") == "anthropic"
-            and record.get("source") == "claude_statusline"
+    if (not record.get("disabled") and record.get("session") == session and record.get("provider") == provider
+            and record.get("source") == source
             and 0 <= time.time() - summary(record)["usage_updated_at"] <= 1800):
         return record
 
@@ -222,7 +259,7 @@ def fresh_claude_usage(state, session):
 def _validate_sample(record):
     context = record.get("context_percent")
     windows = record.get("quota_windows", {})
-    if (record.get("provider") not in ("anthropic", "openai")
+    if (record.get("provider") not in ("anthropic", "openai", "antigravity")
             or not _text(record.get("session"))
             or (context is not None and _percent(context) is None)
             or not isinstance(windows, dict)):
@@ -259,7 +296,7 @@ def handoff_time(data):
     ready = phase == "ready"
     if (phase not in ("instructed", "ready") or data.get("reason") not in ("context", "quota")
             or not _text(data.get("session")) or not _text(data.get("project"))
-            or data.get("provider") not in ("anthropic", "openai")
+            or data.get("provider") not in ("anthropic", "openai", "antigravity")
             or _number(data.get("instructed_at")) is None
             or data.get("notified") is not ready
             or "ready_at" not in data or "session_md_sha256" not in data

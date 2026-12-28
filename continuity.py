@@ -609,11 +609,24 @@ def _hook_usage(payload, binding, state):
                                            "the next session will be pointed at the handoff notes."}))
 
 
+def _antigravity_stop(payload, state):
+    record = usage.fresh_statusline_usage(state, payload["session_id"], "antigravity")
+    project = Path(payload["cwd"]).resolve()
+    if record and record.get("project") and Path(record["project"]).resolve() == project:
+        result = usage.evaluate_handoff(state, record, project, payload["stop_hook_active"])
+        if result["action"] == "block":
+            return {"decision": "continue", "reason": result["reason"]}
+    return {"decision": "stop"}
+
+
 def antigravity_payload(payload):
     event = payload.get("hookEventName")
     if event not in ("SessionStart", "Stop"):
         raise ValueError("Unsupported hookEventName")
     cwd = payload.get("cwd")
+    active = payload.get("continuationActive", False)
+    if not isinstance(active, bool):
+        raise ValueError("Invalid continuationActive")
     if "modelName" in payload and not isinstance(payload["modelName"], str):
         raise ValueError("Invalid modelName")
     paths = payload.get("workspacePaths", [])
@@ -634,7 +647,7 @@ def antigravity_payload(payload):
                 or any(ch in session for ch in "/\\\0")):
             raise ValueError("Invalid conversationId")
     return {"hook_event_name": event, "cwd": cwd, "session_id": session or "",
-            "transcript_path": transcript or ""}
+            "transcript_path": transcript or "", "stop_hook_active": active}
 
 
 def hook(payload, provider, state=None):
@@ -694,7 +707,10 @@ def hook(payload, provider, state=None):
     if event in ("Stop", "PreCompact", "StopFailure"):
         save(path, state, force=event == "StopFailure", lock_timeout=10)
         if provider == "antigravity":
-            print(json.dumps({"decision": "stop"}))
+            response = {"decision": "stop"}
+            with suppress(Exception):
+                response = _antigravity_stop(payload, path.parent.parent)
+            print(json.dumps(response))
             return
         # A broken usage snapshot must never turn a successful save into a hook failure.
         with suppress(Exception):

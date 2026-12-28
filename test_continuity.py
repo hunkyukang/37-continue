@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 import continuity as c
 import install_hooks
+import usage
 
 
 class ContinuityTests(unittest.TestCase):
@@ -135,10 +136,12 @@ class ContinuityTests(unittest.TestCase):
         with patch("recovery.state_path", return_value=self.state), \
                 patch.object(install_hooks, "install") as install, \
                 patch.object(install_hooks, "trim_config_backups") as trim, patch("sys.stdout"):
-            install.side_effect = [True, ValueError, False, False, False]
+            install.side_effect = [True, ValueError]
             with self.assertRaises(ValueError):
                 install_hooks.main()
             trim.assert_not_called()
+            install.side_effect = None
+            install.return_value = False
             install_hooks.main()
             trim.assert_called_once_with(self.state / "config-backups")
 
@@ -425,6 +428,34 @@ class ContinuityTests(unittest.TestCase):
                     "hook", "--provider", "antigravity"]
         self.assertEqual(handler["command"], install_hooks.shell_command(expected))
 
+    def test_antigravity_statusline_install(self):
+        path = self.base / ".gemini/antigravity-cli/settings.json"
+        c.write(path, {"theme": "dark"})
+        original = path.read_bytes()
+        with patch.object(Path, "home", return_value=self.base), patch("sys.stdout"), \
+                patch("recovery.state_path", return_value=self.state):
+            install_hooks.main()
+            install_hooks.main()
+        backups = list(self.state.glob("config-backups/*/antigravity-cli-settings.json"))
+        self.assertEqual([p.read_bytes() for p in backups], [original])
+        args = [os.path.abspath(sys.executable), str(Path(c.__file__).resolve().with_name("statusline.py")),
+                "--provider", "antigravity"]
+        status = dict(type="command", command=install_hooks.shell_command(args), stack_with_default=True)
+        self.assertEqual(c.read(path), {"theme": "dark", "statusLine": status})
+        foreign = {"statusLine": {"type": "command", "command": "custom"}}
+        c.write(path, foreign)
+        warnings = []
+        self.assertFalse(install_hooks.install(path, (), "antigravity", self.state, warnings))
+        self.assertEqual(c.read(path), foreign)
+        self.assertIn(json.dumps(status), warnings[0])
+        for raw in (b"{", b"[]"):
+            path.write_bytes(raw)
+            with self.assertRaises(ValueError):
+                install_hooks.install(path, (), "antigravity", self.state)
+            self.assertEqual(path.read_bytes(), raw)
+        with patch.object(Path, "is_symlink", return_value=True), self.assertRaisesRegex(ValueError, "link"):
+            install_hooks.install(path, (), "antigravity", self.state)
+
     def test_antigravity_install_refuses_invalid_config_and_links(self):
         path = self.base / "hooks.json"
         for raw in (b"{", b"[]", b'{"37-continue":{"Stop":{}}}'):
@@ -464,6 +495,41 @@ class ContinuityTests(unittest.TestCase):
         c.cycle(self.state)
         self.assertNotEqual(folder, c.latest(self.project, self.state))
 
+    def run_antigravity_stop(self, payload):
+        with patch("sys.stdout", new_callable=io.StringIO) as output:
+            c.hook(payload, "antigravity", self.state)
+        return json.loads(output.getvalue())
+
+    def test_antigravity_quota_continuation(self):
+        payload = self.antigravity_stop(self.antigravity_log())
+        record = usage.parse_antigravity_statusline(dict(session_id="session-A", cwd=str(self.project),
+                                                        quota={"day": dict(remaining_fraction=0.1)}))
+        usage.record_usage(self.state, record)
+        with patch.dict(os.environ, CONTINUE_QUOTA_THRESHOLD_PERCENT="91"):
+            self.assertEqual(self.run_antigravity_stop(payload), {"decision": "stop"})
+        active = dict(payload, continuationActive=True)
+        self.assertEqual(self.run_antigravity_stop(active), {"decision": "stop"})
+        result = self.run_antigravity_stop(payload)
+        self.assertEqual(result["decision"], "continue")
+        self.assertIn("SESSION.md", result["reason"])
+        self.assertEqual(c.status(self.state)["handoff_reason"], "quota")
+        self.assertEqual(self.run_antigravity_stop(active), {"decision": "stop"})
+
+    def test_antigravity_context_requires_fresh_matching_usage(self):
+        payload = self.antigravity_stop(self.antigravity_log())
+        record = usage.parse_antigravity_statusline(dict(conversation_id="session-A", cwd=str(self.project),
+                                                        context_window=dict(used_percentage=80)))
+        usage.record_usage(self.state, dict(record, project=str(self.base)))
+        self.assertEqual(self.run_antigravity_stop(payload), {"decision": "stop"})
+        path = usage.record_usage(self.state, record)
+        c.write(path, dict(record, updated_at=time.time() - 1801))
+        self.assertEqual(self.run_antigravity_stop(payload), {"decision": "stop"})
+        path.write_bytes(b"{")
+        self.assertEqual(self.run_antigravity_stop(payload), {"decision": "stop"})
+        self.assertTrue(c.latest(self.project, self.state))
+        usage.record_usage(self.state, record)
+        self.assertEqual(self.run_antigravity_stop(payload)["decision"], "continue")
+
     def test_antigravity_start_injects_previous_notes_using_cwd(self):
         payload = dict(hookEventName="SessionStart", cwd=str(self.project), workspacePaths=[str(self.base)],
                        conversationId="new", transcriptPath=str(self.base / "not-created"))
@@ -497,6 +563,7 @@ class ContinuityTests(unittest.TestCase):
         foreign.write_bytes(log.read_bytes())
         payload = self.antigravity_stop(log)
         for change in (dict(workspacePaths=[]), dict(workspacePaths="bad"), dict(cwd=7), dict(modelName=[]),
+                       dict(continuationActive=1), dict(continuationActive=None),
                        dict(conversationId=""), dict(conversationId="other"), dict(conversationId=[]),
                        dict(transcriptPath=None), dict(transcriptPath=""), dict(transcriptPath=str(foreign)),
                        dict(hookEventName="PreCompact"), dict(hookEventName="StopFailure")):
