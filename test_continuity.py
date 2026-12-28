@@ -135,7 +135,7 @@ class ContinuityTests(unittest.TestCase):
         with patch("recovery.state_path", return_value=self.state), \
                 patch.object(install_hooks, "install") as install, \
                 patch.object(install_hooks, "trim_config_backups") as trim, patch("sys.stdout"):
-            install.side_effect = [True, ValueError, False, False]
+            install.side_effect = [True, ValueError, False, False, False]
             with self.assertRaises(ValueError):
                 install_hooks.main()
             trim.assert_not_called()
@@ -396,6 +396,140 @@ class ContinuityTests(unittest.TestCase):
         self.assertEqual(after["hooks"]["Stop"][0], previous["hooks"]["Stop"][0])
         self.assertFalse(install_hooks.install(path, ("SessionStart", "Stop"), "unknown", backups))
         self.assertEqual(c.read(backups / "claude-settings.json"), previous)
+
+    def test_antigravity_install_merges_direct_handlers_once(self):
+        path = self.base / ".gemini/config/hooks.json"
+        existing = {"command": "keep"}
+        previous = {"other": {"Stop": [existing]},
+                    "37-continue": {"Stop": [existing], "PreInvocation": [existing]}}
+        original = json.dumps(previous).encode("utf-8-sig") + b"\r\n"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(original)
+        with patch.object(Path, "home", return_value=self.base), patch("sys.stdout"), \
+                patch("recovery.state_path", return_value=self.state):
+            install_hooks.main()
+            installed = path.read_bytes()
+            install_hooks.main()
+        self.assertEqual(path.read_bytes(), installed)
+        backups = list(self.state.glob("config-backups/*/config-hooks.json"))
+        self.assertEqual([p.read_bytes() for p in backups], [original])
+        data = c.read(path)
+        self.assertEqual(data["other"], previous["other"])
+        group = data["37-continue"]
+        self.assertEqual(set(group), {"SessionStart", "Stop", "PreInvocation"})
+        self.assertEqual(group["PreInvocation"], [existing])
+        self.assertEqual(group["Stop"], [existing, *group["SessionStart"]])
+        handler, = group["SessionStart"]
+        self.assertEqual(handler["type"], "command")
+        expected = [os.path.abspath(sys.executable), str(Path(c.__file__).resolve()),
+                    "hook", "--provider", "antigravity"]
+        self.assertEqual(handler["command"], install_hooks.shell_command(expected))
+
+    def test_antigravity_install_refuses_invalid_config_and_links(self):
+        path = self.base / "hooks.json"
+        for raw in (b"{", b"[]", b'{"37-continue":{"Stop":{}}}'):
+            path.write_bytes(raw)
+            with self.assertRaises(ValueError):
+                install_hooks.install(path, ("Stop",), "antigravity", self.state)
+            self.assertEqual(path.read_bytes(), raw)
+        with patch.object(Path, "is_symlink", return_value=True), self.assertRaisesRegex(ValueError, "link"):
+            install_hooks.install(path, ("Stop",), "antigravity", self.state)
+        self.assertFalse(self.state.exists())
+
+    def antigravity_log(self, root=".gemini/antigravity-cli"):
+        log = self.base / root / "brain/session-A/.system_generated/logs/transcript.jsonl"
+        log.parent.mkdir(parents=True)
+        log.write_bytes(b'{"text":"first"}\n')
+        return log
+
+    def antigravity_stop(self, log):
+        return dict(hookEventName="Stop", transcriptPath=str(log), conversationId="session-A",
+                    workspacePaths=[str(self.project), str(self.base)], modelName="gemini")
+
+    def test_antigravity_stop_cli_saves_workspace_and_allows_stopping(self):
+        log = self.antigravity_log()
+        result = subprocess.run([sys.executable, c.__file__, "hook", "--provider", "antigravity",
+                                 "--state", str(self.state)], input=json.dumps(self.antigravity_stop(log)),
+                                capture_output=True, encoding="utf-8")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"decision": "stop"})
+        folder = c.latest(self.project, self.state)
+        self.assertEqual((folder / "transcript-tail.jsonl").read_bytes(), log.read_bytes())
+        binding = c.read(next((self.state / "bindings").glob("*.json")))
+        self.assertEqual(binding["provider"], "antigravity")
+        self.assertEqual(binding["session"], "session-A")
+        self.assertEqual(binding["checkpoint"], str(folder))
+        self.assertFalse((self.state / "usage").exists())
+        log.write_bytes(b'{"text":"updated"}\n')
+        c.cycle(self.state)
+        self.assertNotEqual(folder, c.latest(self.project, self.state))
+
+    def test_antigravity_start_injects_previous_notes_using_cwd(self):
+        payload = dict(hookEventName="SessionStart", cwd=str(self.project), workspacePaths=[str(self.base)],
+                       conversationId="new", transcriptPath=str(self.base / "not-created"))
+        with patch("sys.stdout", new_callable=io.StringIO) as output:
+            c.hook(payload, "antigravity", self.state)
+        self.assertEqual(json.loads(output.getvalue()), {"injectSteps": []})
+        folder = c.save(self.bind(), self.state)
+        with patch("sys.stdout", new_callable=io.StringIO) as output:
+            c.hook(payload, "antigravity", self.state)
+        step, = json.loads(output.getvalue())["injectSteps"]
+        self.assertIn(str(folder / "SESSION.md"), step["systemMessage"]["systemMessage"])
+        self.assertEqual(folder, c.latest(self.project, self.state))
+
+    def test_antigravity_expands_home_in_transcript_path(self):
+        log = self.antigravity_log()
+        payload = self.antigravity_stop(Path("~") / log.relative_to(self.base))
+        with patch.dict(os.environ, HOME=str(self.base), USERPROFILE=str(self.base)), patch("sys.stdout"):
+            c.hook(payload, "antigravity", self.state)
+        binding = c.read(next((self.state / "bindings").glob("*.json")))
+        self.assertEqual(binding["transcript"], str(log))
+
+    def test_antigravity_rejects_metadata_free_brain_log_outside_cli_root(self):
+        log = self.antigravity_log("other/antigravity-cli")
+        with self.assertRaises(ValueError):
+            c.hook(self.antigravity_stop(log), "antigravity", self.state)
+        self.assertFalse(self.state.exists())
+
+    def test_antigravity_rejects_malformed_stop_and_unverified_paths(self):
+        log = self.antigravity_log()
+        foreign = self.base / "transcript.jsonl"
+        foreign.write_bytes(log.read_bytes())
+        payload = self.antigravity_stop(log)
+        for change in (dict(workspacePaths=[]), dict(workspacePaths="bad"), dict(cwd=7), dict(modelName=[]),
+                       dict(conversationId=""), dict(conversationId="other"), dict(conversationId=[]),
+                       dict(transcriptPath=None), dict(transcriptPath=""), dict(transcriptPath=str(foreign)),
+                       dict(hookEventName="PreCompact"), dict(hookEventName="StopFailure")):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                c.hook(dict(payload, **change), "antigravity", self.state)
+        with self.assertRaises(ValueError):
+            c.register(self.project, log, "session-A", "openai", self.state)
+        self.assertFalse(self.state.exists())
+
+    def test_antigravity_metadata_fallback_does_not_enable_export_or_usage(self):
+        self.transcript.write_text(json.dumps(dict(cwd=str(self.project), sessionId="session-A",
+                                                   model_provider="openai")), encoding="utf-8")
+        with patch("sys.stdout"), patch("continuity._hook_usage") as usage:
+            c.hook(self.antigravity_stop(self.transcript), "antigravity", self.state)
+        usage.assert_not_called()
+        self.assertTrue((c.latest(self.project, self.state) / "transcript-tail.jsonl").exists())
+        with self.assertRaises(ValueError):
+            c.approve_export(self.project, self.export(), "antigravity", self.state)
+        c.approve_export(self.project, self.export(), "zai", self.state)
+        job = next((self.state / "pending").glob("*.json"))
+        self.assertEqual(c.process_summary(job, self.state), "provider_not_independent_or_unknown")
+
+    def test_antigravity_mixed_metadata_discards_tail(self):
+        log = self.antigravity_log()
+        for record in (dict(cwd=str(self.base), sessionId="session-A"), dict(conversationId="other"),
+                       dict(type="session_meta", payload=dict(id="other")),
+                       dict(type="session_meta", payload=dict(cwd=str(self.project), id="other"))):
+            with self.subTest(record=record), patch("sys.stdout"):
+                log.write_text('{}\n' + json.dumps(record) + '\n', encoding="utf-8")
+                c.hook(self.antigravity_stop(log), "antigravity", self.state)
+                folder = c.latest(self.project, self.state)
+                self.assertFalse((folder / "transcript-tail.jsonl").exists())
+                self.assertFalse(c.read(folder / "metadata.json")["transcript_complete"])
 
     @unittest.skipUnless(c.os.name == "posix", "POSIX permissions")
     def test_hook_backup_is_private_and_byte_exact(self):

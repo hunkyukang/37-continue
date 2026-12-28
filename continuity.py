@@ -41,8 +41,12 @@ def project_key(project):
     return hashlib.sha256(os.path.normcase(str(Path(project).resolve())).encode()).hexdigest()[:16]
 
 
-def validate(project, transcript, session):
+def validate(project, transcript, session, provider=None):
     project = Path(project).resolve(strict=True)
+    if provider == "antigravity":
+        transcript = Path(transcript).absolute()
+        if recovery.antigravity_transcript(transcript, session):
+            return project, transcript, {}
     transcript = Path(transcript).resolve(strict=True)
     info = recovery.metadata(transcript)
     if not info or os.path.normcase(info["project"]) != os.path.normcase(str(project)):
@@ -53,6 +57,8 @@ def validate(project, transcript, session):
 
 
 def session_provider(declared, info):
+    if declared == "antigravity":
+        return declared
     actual = info.get("provider")
     if actual is None:
         return declared
@@ -119,7 +125,7 @@ def cleanup_bindings(state, project, current):
 
 
 def register(project, transcript, session, provider, state=None, lock_timeout=0):
-    project, transcript, info = validate(project, transcript, session)
+    project, transcript, info = validate(project, transcript, session, provider)
     state = recovery.state_path(state, project)
     binding = {"project": str(project), "transcript": str(transcript),
                "session": session, "provider": session_provider(provider, info)}
@@ -413,7 +419,8 @@ def save(binding_path, state=None, force=False, lock_timeout=0):
     binding_path = Path(binding_path)
     with lock(state / "locks" / (binding_path.stem + ".lock"), timeout=lock_timeout):
         item = read(checked_binding(binding_path, state))
-        project, transcript, info = validate(item["project"], item["transcript"], item["session"])
+        project, transcript, info = validate(
+            item["project"], item["transcript"], item["session"], item["provider"])
         recovery.state_path(state, project)
         provider = session_provider(item["provider"], info)
         stat = transcript.stat()
@@ -427,7 +434,7 @@ def save(binding_path, state=None, force=False, lock_timeout=0):
                 return None
             item["provider"] = provider
             folder = recovery.checkpoint(project, transcript, state, expected_session=item["session"],
-                                         project_locked=True)
+                                         project_locked=True, provider=provider)
             try:
                 publish_pointer(project, folder, item["session"])
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -602,9 +609,39 @@ def _hook_usage(payload, binding, state):
                                            "the next session will be pointed at the handoff notes."}))
 
 
+def antigravity_payload(payload):
+    event = payload.get("hookEventName")
+    if event not in ("SessionStart", "Stop"):
+        raise ValueError("Unsupported hookEventName")
+    cwd = payload.get("cwd")
+    if "modelName" in payload and not isinstance(payload["modelName"], str):
+        raise ValueError("Invalid modelName")
+    paths = payload.get("workspacePaths", [])
+    if not isinstance(paths, list) or not all(isinstance(p, str) and p.strip() for p in paths):
+        raise ValueError("Invalid workspacePaths")
+    if cwd in (None, "") and paths:
+        cwd = paths[0]
+    if not isinstance(cwd, str) or not cwd.strip() or not Path(cwd).is_dir():
+        raise ValueError("Invalid Antigravity working directory")
+    session = payload.get("conversationId")
+    transcript = payload.get("transcriptPath")
+    if event == "Stop" or "transcriptPath" in payload:
+        if not isinstance(transcript, str) or not transcript.strip():
+            raise ValueError("Invalid transcriptPath")
+        transcript = os.path.expanduser(transcript)
+    if event == "Stop" or transcript or "conversationId" in payload:
+        if (not isinstance(session, str) or not session.strip() or session in (".", "..")
+                or any(ch in session for ch in "/\\\0")):
+            raise ValueError("Invalid conversationId")
+    return {"hook_event_name": event, "cwd": cwd, "session_id": session or "",
+            "transcript_path": transcript or ""}
+
+
 def hook(payload, provider, state=None):
     if not isinstance(payload, dict):
         raise ValueError("Hook payload must be an object")
+    if provider == "antigravity":
+        payload = antigravity_payload(payload)
     if not isinstance(payload.get("cwd"), str) or not payload["cwd"]:
         raise ValueError("Hook cwd must be a nonempty string")
     for field in ("transcript_path", "session_id"):
@@ -620,11 +657,18 @@ def hook(payload, provider, state=None):
             folder = latest(project, state)
         except (OSError, ValueError, KeyError, TypeError):
             folder = None
-            print("Continue previous checkpoint unavailable; registering the new session.", file=sys.stderr)
+            print("Continue previous checkpoint unavailable.", file=sys.stderr)
         if folder:
-            print("Continue: read local recovery notes at " + str(folder / "SESSION.md") +
-                  "; if present read SESSION.ai-draft.md as an unverified draft. "
-                  "Check actual files and current user instructions before continuing.")
+            message = ("Continue: read local recovery notes at " + str(folder / "SESSION.md") +
+                       "; if present read SESSION.ai-draft.md as an unverified draft. "
+                       "Check actual files and current user instructions before continuing.")
+        if provider == "antigravity":
+            # The new transcript may not exist until after SessionStart.
+            steps = [{"systemMessage": {"systemMessage": message}}] if folder else []
+            print(json.dumps({"injectSteps": steps}))
+            return
+        if folder:
+            print(message)
         try:
             draft = last_good_summary(project, state)
             if draft:
@@ -649,6 +693,9 @@ def hook(payload, provider, state=None):
     path = register(project, transcript, payload["session_id"], provider, state, lock_timeout=10)
     if event in ("Stop", "PreCompact", "StopFailure"):
         save(path, state, force=event == "StopFailure", lock_timeout=10)
+        if provider == "antigravity":
+            print(json.dumps({"decision": "stop"}))
+            return
         # A broken usage snapshot must never turn a successful save into a hook failure.
         with suppress(Exception):
             _hook_usage(payload, read(recovery.unlinked(path)), path.parent.parent)
@@ -701,7 +748,7 @@ def main():
     parser.add_argument("--project", type=Path)
     parser.add_argument("--transcript", type=Path)
     parser.add_argument("--session")
-    parser.add_argument("--provider", choices=("openai", "zai", "unknown"), default="unknown")
+    parser.add_argument("--provider", choices=("openai", "zai", "unknown", "antigravity"), default="unknown")
     parser.add_argument("--export", type=Path)
     parser.add_argument("--allow-future-edits", action="store_true",
                         help="Approve future changes to the three curated export fields")
@@ -709,6 +756,8 @@ def main():
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--interval", type=int, default=60)
     args = parser.parse_args()
+    if args.provider == "antigravity" and args.action in ("approve-export", "summarize"):
+        parser.error("Antigravity is not an export or summary provider")
     if args.action == "status":
         for field, value in status(args.state, args.project).items():
             print(f"{field.replace('_', ' ')}: {value if value is not None else 'none'}")

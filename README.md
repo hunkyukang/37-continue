@@ -7,7 +7,7 @@
 ![MIT](https://img.shields.io/badge/license-MIT-green)
 
 
-**Engines stop. The handoff stays.** Local, zero-LLM checkpoints for Codex and Claude Code sessions — when token usage runs out, context fills up, or a session dies, another AI (or a human) picks up from the last successful checkpoint.
+**Engines stop. The handoff stays.** Local, zero-LLM checkpoints for Codex, Claude Code, and Antigravity CLI sessions — when token usage runs out, context fills up, or a session dies, another AI (or a human) picks up from the last successful checkpoint.
 
 If goal mode and Ralph loops are the engine that drives work to completion, 37_continue is the insurance that the handoff survives the engine stopping. It does not judge completion or run autonomously; pair it with goal mode or a Ralph loop for that.
 
@@ -18,7 +18,7 @@ If goal mode and Ralph loops are the engine that drives work to completion, 37_c
 ```text
 Codex token limit hit / context full / crash
         -> local checkpoint (no model call, owner-only files)
-        -> Claude Code, a fresh Codex session, or a human picks it up
+        -> Claude Code, Antigravity CLI, a fresh Codex session, or a human picks it up
 ```
 
 ![Terminal demo: saving a checkpoint and picking it up](demo.gif)
@@ -31,7 +31,10 @@ Requires Python 3.10+. Install the hooks once (existing settings are backed up a
 python install_hooks.py
 ```
 
-In Codex, review and trust the hooks once via `/hooks`; untrusted hooks do not run. Then just work. `Stop`/`PreCompact` hooks checkpoint every turn, `SessionStart` surfaces the previous checkpoint in a new session, and at 80% context or 90% token usage the agent is asked once to write up `SESSION.md` before you run `/clear` yourself.
+All three clients save a local checkpoint on `Stop`. On `SessionStart`, the next session gets the path to the project's latest checkpoint notes.
+
+- **Codex and Claude Code** also save on `PreCompact`. At 80% context or 90% token usage, the hook asks the agent once to write up `SESSION.md` before you run `/clear` yourself. In Codex, review and trust the hooks via `/hooks` before using them.
+- **Antigravity CLI** uses the `37-continue` group in `~/.gemini/config/hooks.json`. Its [hooks](https://antigravity.google/docs/hooks/) have no `PreCompact` equivalent or `StopFailure` event. The payloads provide no documented token or context readings, so 37_continue skips usage detection and threshold prompts. After saving, the hook allows the agent to stop.
 
 ```sh
 python recovery.py --project <project path> --transcript <transcript path>
@@ -60,7 +63,7 @@ What it deliberately does **not** do: no auto-resume, no killing or restarting s
 | Role | Engine that drives work to completion | Insurance for when the engine stops |
 | Setup | A completion condition or a task list (PRD) | Install hooks once; works with interactive sessions as-is |
 | When token/context limits hit | The loop stops inside that tool | Latest checkpoint is already on local disk |
-| Next actor | Same tool, next iteration | Codex, Claude Code, or a human |
+| Next actor | Same tool, next iteration | Codex, Claude Code, Antigravity CLI, or a human |
 | Model call to checkpoint | Varies by tool | **Zero** — offline save |
 | Data leaving the machine | Varies by tool | **None automatically**; explicit export approval only |
 | Dormant project | State may age out with the tool | Checkpoints never expire by date |
@@ -70,7 +73,7 @@ Use them together: let goal mode or a Ralph loop drive, and let 37_continue catc
 
 ## Usage detection and handoff
 
-Run `python install_hooks.py` to merge hooks and back up existing settings before changes. After saving a checkpoint, the `Stop` hook checks two thresholds.
+Run `python install_hooks.py` to merge hooks and back up existing settings before changes. In Codex and Claude Code, the `Stop` hook checks two thresholds after saving a checkpoint.
 
 | Case | Trigger | Environment variable | Default |
 | --- | --- | --- | --- |
@@ -89,7 +92,7 @@ At each threshold crossing, the hook asks the agent once to record the current s
 
 - Saving a local checkpoint must succeed without any model call or network.
 - Verified file state is recorded separately from inferred intent.
-- Records are stored per project; handoffs from different projects never mix.
+- Records are stored per project. For Antigravity CLI transcripts without project metadata, 37_continue uses the hook’s `cwd` (or the first entry in `workspacePaths`) and requires the path to end in `.gemini/antigravity-cli/brain/<conversationId>/.system_generated/logs/transcript.jsonl` with the hook’s conversation ID. This check cannot independently verify the project. If project or session metadata conflicts with the hook, the transcript tail is omitted.
 - If the summary model fails or returns empty output, the last good handoff is preserved.
 - No auto-resume, no killing other AI processes, no keeping the machine awake. Running sessions are never restarted.
 - Raw logs are never auto-uploaded. External summarization only sends an export file the user explicitly approved.
@@ -138,7 +141,7 @@ At each threshold crossing, the hook asks the agent once to record the current s
 ## Verification status
 
 - GitHub Actions CI runs the test suite on Ubuntu and Windows with Python 3.10 and 3.13.
-- `python3 -m unittest test_recovery test_continuity test_usage`: 186 tests on Linux, 181 passed, 5 skipped (Windows-only tests and tests requiring `pwsh`). The temporary directory must be outside Git worktrees.
+- `python3 -m unittest test_recovery test_continuity test_usage`: 193 tests on Linux, 188 passed, 5 skipped (Windows-only tests and tests requiring `pwsh`). The temporary directory must be outside Git worktrees.
 - Verified end to end in a clean temporary home: hook install, SessionStart/Stop hooks, checkpoint save, and previous-checkpoint surfacing in a new session (2026-12-15).
 - Verified on Linux with the real Codex client (codex-cli 0.177.3, 2026-12-15): the Stop hook created a checkpoint and the next session's SessionStart hook injected the previous checkpoint path into context. Codex hook trust approval is required; before approval, hooks silently did not run under non-interactive `codex exec`. Review and approve them via `/hooks` in an interactive session.
 - Fresh hook/scheduled-task installation on a clean Windows machine is not yet verified.

@@ -40,6 +40,43 @@ def install(path, events, provider, backup_root, warnings=None):
         data = json.loads(original.decode("utf-8-sig")) if original is not None else {}
     except ValueError as exc:
         raise ValueError(f"Invalid JSON in {path}: {exc}") from exc
+    arguments = [os.path.abspath(sys.executable), str(Path(__file__).resolve().with_name("continuity.py")),
+                 "hook", "--provider", provider]
+    command = shell_command(arguments)
+    if provider == "antigravity":
+        merge_antigravity(data, path, events, command)
+    else:
+        merge_client_hooks(data, path, events, provider, arguments, command, warnings)
+    updated = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    if original is not None and json.loads(original.decode("utf-8-sig")) == data:
+        return False
+    backup_root = Path(backup_root)
+    recovery.private_mkdir(backup_root)
+    if original is not None:
+        backup = backup_root / (path.parent.name + "-" + path.name)
+        # Preserve the exact bytes (BOM, line endings, encoding) without
+        # inheriting source permissions.
+        recovery.atomic_write_bytes(backup, original)
+    if path.exists() and path.read_bytes() != original:
+        raise RuntimeError("Configuration changed concurrently; refusing overwrite")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    recovery.atomic_write(path, updated)
+    return True
+
+
+def merge_antigravity(data, path, events, command):
+    if not isinstance(data, dict) or not all(isinstance(group, dict) for group in data.values()):
+        raise ValueError(f"Hook groups must be objects in {path}")
+    group = data.setdefault("37-continue", {})
+    for event in events:
+        handlers = group.setdefault(event, [])
+        if not isinstance(handlers, list) or not all(isinstance(h, dict) for h in handlers):
+            raise ValueError(f"{event} must be a list of handlers in {path}")
+        if not any(h.get("command") == command for h in handlers):
+            handlers.append({"type": "command", "command": command, "timeout": 60})
+
+
+def merge_client_hooks(data, path, events, provider, arguments, command, warnings):
     if not isinstance(data, dict) or not isinstance(data.get("hooks", {}), dict):
         raise ValueError(f"Config and hooks must be objects in {path}")
     for event, groups in data.get("hooks", {}).items():
@@ -52,9 +89,6 @@ def install(path, events, provider, backup_root, warnings=None):
             if not isinstance(handlers, list) or not all(isinstance(h, dict) for h in handlers):
                 raise ValueError(f"{event} hooks must be a list of objects in {path}")
     hooks = data.setdefault("hooks", {})
-    arguments = [os.path.abspath(sys.executable), str(Path(__file__).resolve().with_name("continuity.py")),
-                 "hook", "--provider", provider]
-    command = shell_command(arguments)
     if provider == "unknown" and path.name == "settings.json":
         script = Path(__file__).resolve().with_name("statusline.py")
         status_args = [arguments[0], str(script)]
@@ -86,21 +120,6 @@ def install(path, events, provider, backup_root, warnings=None):
         if provider == "openai":
             for handler in matching:
                 handler["commandWindows"] = powershell_command(arguments)
-    updated = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-    if original is not None and json.loads(original.decode("utf-8-sig")) == data:
-        return False
-    backup_root = Path(backup_root)
-    recovery.private_mkdir(backup_root)
-    if original is not None:
-        backup = backup_root / (path.parent.name + "-" + path.name)
-        # Preserve the exact bytes (BOM, line endings, encoding) without
-        # inheriting source permissions.
-        recovery.atomic_write_bytes(backup, original)
-    if path.exists() and path.read_bytes() != original:
-        raise RuntimeError("Configuration changed concurrently; refusing overwrite")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    recovery.atomic_write(path, updated)
-    return True
 
 
 def trim_config_backups(directory):
@@ -135,6 +154,8 @@ def main():
     warnings = []
     install(Path.home() / ".claude/settings.json", ("SessionStart", "Stop", "StopFailure", "PreCompact"),
             "unknown", backup, warnings=warnings)
+    install(Path.home() / ".gemini/config/hooks.json", ("SessionStart", "Stop"),
+            "antigravity", backup)
     for warning in warnings:
         print(warning, file=sys.stderr)
     trim_config_backups(backup.parent)

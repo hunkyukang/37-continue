@@ -107,16 +107,42 @@ MAX_TAIL_CHARS = 2_000_000
 MAX_LINE_CHARS = 262_144
 
 
-def transcript_snapshot(path, project, expected_session=None):
+def antigravity_transcript(path, session):
+    """Return the file identity only for the CLI's conversation-specific log."""
+    path = unlinked(path)
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError("Antigravity transcript must be a regular file with a single link")
+    suffix = (".gemini", "antigravity-cli", "brain", session, ".system_generated", "logs", "transcript.jsonl")
+    if session and path.parts[-len(suffix):] == suffix:
+        return info
+    return None
+
+
+def _antigravity_session_conflict(obj, data, expected_session):
+    # An ordinary event's id may identify the event, not the conversation.
+    if isinstance(obj, dict) and obj.get("type") == "session_meta" and "id" in data:
+        if data["id"] != expected_session:
+            return True
+    return any(field in data and data[field] != expected_session
+               for field in ("conversationId", "sessionId"))
+
+
+def transcript_snapshot(path, project, expected_session=None, *, provider=None):
     tail = deque(maxlen=300)
     tail_chars = 0
     verified = False
     count = 0
     try:
         # Verify and capture through one handle: rotation must not switch projects.
-        # Capture starts only at the verified metadata line, and a later
-        # metadata line for another project/session invalidates the tail.
+        # Only Antigravity can establish identity by path before the first record.
+        identity = antigravity_transcript(path, expected_session) if provider == "antigravity" else None
         with Path(path).open(encoding="utf-8-sig", errors="replace") as stream:
+            if identity is not None:
+                opened = os.fstat(stream.fileno())
+                if not os.path.samestat(identity, opened) or opened.st_nlink != 1:
+                    raise ValueError("Antigravity transcript replaced while opening")
+                verified = True
             for line in stream:
                 try:
                     obj = json.loads(line)
@@ -126,6 +152,10 @@ def transcript_snapshot(path, project, expected_session=None):
                 cwd = data.get("cwd")
                 if verified and cwd and not isinstance(cwd, str):
                     return None, ["Transcript contains an invalid cwd; tail not copied."]
+                if provider == "antigravity" and _antigravity_session_conflict(obj, data, expected_session):
+                    if verified:
+                        return None, ["Transcript contains another session's records; tail not copied."]
+                    raise ValueError("Transcript session does not match binding")
                 info = _session_metadata(data)
                 if info:
                     data, session = info
@@ -133,6 +163,9 @@ def transcript_snapshot(path, project, expected_session=None):
                         if verified:
                             return None, ["Transcript contains another project's records; tail not copied."]
                         raise ValueError("Transcript cwd does not match project; refusing cross-project recovery")
+                    if identity is not None and "id" not in data and "sessionId" not in data:
+                        # The path supplies the missing session for cwd-only records.
+                        session = expected_session
                     if expected_session is not None and session != expected_session:
                         if verified:
                             return None, ["Transcript contains another session's records; tail not copied."]
@@ -511,12 +544,15 @@ def prune_checkpoints(folder, warnings):
         warnings.append("Checkpoint pruning log unavailable.")
 
 
-def checkpoint(project, transcript=None, state=None, expected_session=None, *, project_locked=False, summary_stack=None):
+def checkpoint(project, transcript=None, state=None, expected_session=None, *, project_locked=False,
+               summary_stack=None, provider=None):
     project = Path(project).resolve(strict=True)
     if not project.is_dir():
         raise ValueError("Project must be a directory")
     state = state_path(state, project)
-    tail, warnings = transcript_snapshot(transcript, project, expected_session) if transcript else (None, [])
+    tail, warnings = None, []
+    if transcript:
+        tail, warnings = transcript_snapshot(transcript, project, expected_session, provider=provider)
     key = hashlib.sha256(os.path.normcase(str(project)).encode()).hexdigest()[:16]
     # Continuity holds this lock through publication of the pending job.
     with nullcontext() if project_locked else lock(state / "locks" / (key + ".lock"), timeout=10):

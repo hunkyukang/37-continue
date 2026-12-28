@@ -7,9 +7,9 @@
 ![MIT](https://img.shields.io/badge/license-MIT-green)
 
 
-**엔진이 멈춰도 인수인계는 남는다.** Codex·Claude Code 세션의 로컬 체크포인트 보험 — 토큰이 다 되거나 컨텍스트가 차거나 세션이 끊겨도, 다른 AI나 사람이 마지막으로 성공한 체크포인트부터 이어받는다.
+**엔진이 멈춰도 인수인계는 남는다.** Codex·Claude Code·Antigravity CLI 세션의 로컬 체크포인트 보험 — 토큰이 다 되거나 컨텍스트가 차거나 세션이 끊겨도, 다른 AI나 사람이 마지막으로 성공한 체크포인트부터 이어받는다.
 
-goal 모드나 랄프루프가 일을 끝까지 몰고 가는 엔진이라면, 37_continue는 엔진이 멈춰도 인수인계가 남는 보험이다. 완료 판정이나 자율 실행은 하지 않는다 — 그건 goal 모드·랄프루프와 조합해서 쓰는 몫이다.
+goal mode나 랄프루프가 일을 끝까지 몰고 가는 엔진이라면, 37_continue는 엔진이 멈춰도 인수인계가 남는 보험이다. 완료 판정이나 자율 실행은 하지 않는다 — 그건 goal mode·랄프루프와 조합해서 쓰는 몫이다.
 
 - **모델 호출 없이 저장** — 네트워크가 없어도 로컬 디스크에 체크포인트가 남는다
 - **원문 자동 업로드 금지** — 외부 요약은 명시적으로 승인한 export만 보낸다
@@ -18,7 +18,7 @@ goal 모드나 랄프루프가 일을 끝까지 몰고 가는 엔진이라면, 3
 ```text
 Codex 토큰 소진 / 컨텍스트 가득 / 세션 종료
         -> 로컬 체크포인트 (모델 호출 0, 소유자 전용 파일)
-        -> Claude Code, 새 Codex 세션, 또는 사람이 이어받음
+        -> Claude Code, Antigravity CLI, 새 Codex 세션 또는 사람이 이어받음
 ```
 
 ![터미널 데모: 체크포인트 저장과 이어받기](demo.gif)
@@ -31,7 +31,10 @@ Codex 토큰 소진 / 컨텍스트 가득 / 세션 종료
 python install_hooks.py
 ```
 
-Codex에서는 `/hooks`에서 훅을 한 번 검토·신뢰 승인해야 한다. 승인 전에는 훅이 실행되지 않는다. 그다음은 평소대로 작업하면 된다. `Stop`/`PreCompact` 훅이 턴마다 체크포인트를 저장하고, `SessionStart` 훅이 새 세션에 이전 체크포인트를 알려주며, 컨텍스트 80%·토큰 사용량 90%에 닿으면 에이전트에게 `SESSION.md` 정리를 한 번 지시한 뒤 사용자가 직접 `/clear`를 실행한다.
+세 클라이언트 모두 `Stop` 훅이 로컬 체크포인트를 저장한다. 다음 세션이 시작되면 `SessionStart` 훅이 해당 프로젝트의 최신 체크포인트에 있는 인수인계 문서 경로를 알려 준다.
+
+- **Codex와 Claude Code**는 `PreCompact`에서도 체크포인트를 저장한다. 컨텍스트 사용률이 80% 또는 토큰 사용률이 90%에 이르면 에이전트에게 `SESSION.md` 정리를 한 번 요청한다. 사용자가 내용을 확인하고 직접 `/clear`를 실행한다. Codex에서는 먼저 `/hooks`에서 훅을 검토하고 신뢰 승인을 해야 한다.
+- **Antigravity CLI**는 `~/.gemini/config/hooks.json`의 `37-continue` 그룹을 사용한다. [지원하는 훅](https://antigravity.google/docs/hooks/) 중에는 `PreCompact`에 해당하는 이벤트와 `StopFailure`가 없다. 공식 훅 입력 사양에 토큰·컨텍스트 사용량 정보가 없어 사용량 감지와 임계값 알림을 지원하지 않는다. 저장을 마치면 에이전트가 그대로 멈출 수 있다.
 
 ```sh
 # 체크포인트 저장
@@ -61,24 +64,24 @@ python continuity.py latest --project <프로젝트 경로>
 
 의도적으로 하지 않는 것: 자동 resume, 세션 강제 종료·재시작, 절전 방지, 원문 로그 자동 업로드. 사용량 감지는 Claude Code와 Codex만 대상이며, GLM/z.ai 등 Anthropic 이외 서버로 연결한 Claude Code는 제외한다.
 
-## goal 모드·랄프루프와의 역할 분담
+## goal mode·랄프루프와의 역할 분담
 
-|  | goal 모드·랄프루프 | 37_continue |
+|  | goal mode·랄프루프 | 37_continue |
 | --- | --- | --- |
 | 역할 | 일을 끝까지 몰고 가는 엔진 | 엔진이 멈출 때의 인수인계 보험 |
 | 준비물 | 완료 조건이나 작업 목록(PRD) | 훅 한 번 설치, 대화형 작업 그대로 |
 | 토큰·컨텍스트 소진 시 | 그 도구 안에서 루프가 멈춤 | 직전 체크포인트가 이미 로컬에 있음 |
-| 다음 주체 | 같은 도구의 다음 반복 | Codex, Claude Code, 또는 사람 |
+| 다음 주체 | 같은 도구의 다음 반복 | Codex, Claude Code, Antigravity CLI 또는 사람 |
 | 체크포인트 모델 호출 | 도구마다 다름 | **0회**, 오프라인 저장 |
 | 데이터 반출 | 도구마다 다름 | **자동 반출 없음**, 명시적 export 승인만 |
 | 휴면 프로젝트 | 도구 상태와 함께 낡을 수 있음 | 날짜로 삭제하지 않음 |
 
-함께 쓰는 조합이다: goal 모드·랄프루프가 몰고, 37_continue가 떨어뜨린 것을 받는다.
+함께 쓰는 조합이다: goal mode·랄프루프가 몰고, 37_continue가 떨어뜨린 것을 받는다.
 
 
 ## 사용량 감지와 인수인계
 
-`python install_hooks.py`로 훅을 설치하면 `Stop` 훅이 체크포인트를 저장한 뒤 두 가지 기준을 확인한다.
+Codex와 Claude Code에서는 `Stop` 훅이 체크포인트를 저장한 뒤 두 가지 기준을 확인한다.
 
 | 경우 | 인수인계 조건 | 환경 변수 | 기본값 |
 | --- | --- | --- | --- |
@@ -97,7 +100,7 @@ python continuity.py latest --project <프로젝트 경로>
 
 - 로컬 체크포인트는 모델 호출 없이 성공해야 한다. 네트워크가 없어도 저장된다.
 - 실제 확인한 파일 상태와 AI가 추정한 의도를 구분해 기록한다.
-- 기록은 프로젝트별로 저장한다. 서로 다른 프로젝트의 인수인계를 섞지 않는다.
+- 기록은 프로젝트별로 저장한다. Antigravity CLI 대화 기록에 프로젝트 메타데이터가 없으면 훅의 `cwd`(없으면 `workspacePaths`의 첫 번째 경로)를 프로젝트로 사용한다. 이때 파일 경로는 `.gemini/antigravity-cli/brain/<conversationId>/.system_generated/logs/transcript.jsonl`로 끝나야 하며 대화 ID는 훅의 값과 일치해야 한다. 이 검사만으로는 실제 프로젝트를 확인할 수 없다. 프로젝트나 세션 메타데이터가 훅 정보와 다르면 대화 기록의 끝부분을 복사하지 않는다.
 - 요약 모델이 실패하거나 빈 출력을 내면 마지막 정상 인수인계를 보존한다.
 - 자동 resume, 다른 AI 프로세스 종료, 절전 방지 기능은 없다. 기존 실행 중 세션은 재시작하지 않는다.
 - 원문 로그는 자동 업로드하지 않는다. 외부 요약은 사용자가 명시적으로 승인한 export 파일만 보낸다.
@@ -145,7 +148,7 @@ python continuity.py latest --project <프로젝트 경로>
 ## 검증 상태
 
 - GitHub Actions CI는 Ubuntu와 Windows에서 Python 3.10 및 3.13으로 테스트를 실행한다.
-- `python3 -m unittest test_recovery test_continuity test_usage`: Linux에서 186개 실행, 181개 통과, 5개 스킵(Windows 전용 및 `pwsh` 필요 테스트). 임시 디렉터리는 Git 작업 트리 밖에 있어야 한다.
+- `python3 -m unittest test_recovery test_continuity test_usage`: Linux에서 193개 실행, 188개 통과, 5개 스킵(Windows 전용 및 `pwsh` 필요 테스트). 임시 디렉터리는 Git 작업 트리 밖에 있어야 한다.
 - 깨끗한 임시 홈에서 훅 설치 → SessionStart/Stop 훅 → 체크포인트 저장 → 새 세션 복구 안내까지 실제 흐름을 확인했다(2026-12-15).
 - Linux에서 실제 Codex 클라이언트(codex-cli 0.177.3)가 훅을 실행하는 것을 확인했다(2026-12-15): Stop 훅이 체크포인트를 만들고, 다음 새 세션 SessionStart 훅이 이전 체크포인트 경로를 컨텍스트에 주입했다. 단, Codex 훅 신뢰 승인이 필요하다. 신뢰 승인 전에는 비대화형 `codex exec`에서 훅이 조용히 실행되지 않았다. 대화형 세션의 `/hooks`에서 검토·승인하라.
 - 훅·예약 작업 신규 설치 경로는 깨끗한 Windows 환경에서 아직 검증되지 않았다.
