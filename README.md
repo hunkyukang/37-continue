@@ -52,7 +52,7 @@ python continuity.py latest --project <project path>
 | --- | --- |
 | Linux | Supported, verified end to end with the real Codex client (2026-12-15) |
 | Windows | Supported: full test suite (204 tests, 16 skipped), fresh hook installation into an isolated profile (run twice, idempotent), and an Antigravity Stop-hook checkpoint save verified on a real Windows machine (2026-12-28). Real-client hook execution and scheduled-task installation are **not yet verified** |
-| macOS | **Unverified** (POSIX paths, never tested) |
+| macOS | Supported: full test suite passes on GitHub Actions macOS runners in CI (2026-12-28). Real-client hook execution is **not yet verified** |
 
 What it deliberately does **not** do: no auto-resume, no killing or restarting sessions, no keeping the machine awake, no raw-log auto-upload. Usage detection excludes Claude Code routed through GLM/z.ai or other non-Anthropic hosts.
 

@@ -60,7 +60,7 @@ python continuity.py latest --project <프로젝트 경로>
 | --- | --- |
 | Linux | 지원, 실제 Codex 클라이언트로 전 과정 검증(2026-12-15) |
 | Windows | 지원: 실제 Windows에서 전체 테스트(204개 중 16개 스킵), 격리 프로필에 훅 신규 설치(2회 실행·멱등), Antigravity Stop 훅 체크포인트 저장을 검증(2026-12-28). 실제 클라이언트 훅 실행과 예약 작업 설치는 **아직 미검증** |
-| macOS | **미검증** (POSIX 경로, 확인한 적 없음) |
+| macOS | 지원: GitHub Actions macOS 러너 CI에서 전체 테스트 통과(2026-12-28). 실제 클라이언트 훅 실행은 **아직 미검증** |
 
 의도적으로 하지 않는 것: 자동 resume, 세션 강제 종료·재시작, 절전 방지, 원문 로그 자동 업로드. GLM/z.ai 등 Anthropic 이외 서버로 연결한 Claude Code는 사용량 감지 대상에서 제외한다.
 
