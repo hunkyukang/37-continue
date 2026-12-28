@@ -477,6 +477,21 @@ class ContinuityTests(unittest.TestCase):
         return dict(hookEventName="Stop", transcriptPath=str(log), conversationId="session-A",
                     workspacePaths=[str(self.project), str(self.base)], modelName="gemini")
 
+    def test_cli_missing_required_arguments_is_a_clear_error(self):
+        for argv, expected in (
+                (["save", "--project", str(self.project)], "save requires --project PATH and --transcript PATH"),
+                (["register"], "register requires --project PATH and --transcript PATH"),
+                (["approve-export", "--project", str(self.project)],
+                 "approve-export requires --project PATH and --export PATH"),
+                (["summarize"], "summarize requires --project PATH")):
+            with self.subTest(argv=argv):
+                result = subprocess.run([sys.executable, c.__file__, *argv,
+                                         "--state", str(self.state)],
+                                        capture_output=True, encoding="utf-8")
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(expected, result.stderr)
+                self.assertNotIn("TypeError", result.stderr)
+
     def test_antigravity_stop_cli_saves_workspace_and_allows_stopping(self):
         log = self.antigravity_log()
         result = subprocess.run([sys.executable, c.__file__, "hook", "--provider", "antigravity",

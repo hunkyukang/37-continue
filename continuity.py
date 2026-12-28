@@ -774,6 +774,12 @@ def main():
     args = parser.parse_args()
     if args.provider == "antigravity" and args.action in ("approve-export", "summarize"):
         parser.error("Antigravity is not an export or summary provider")
+    if args.action in ("register", "save") and not (args.project and args.transcript):
+        parser.error(f"{args.action} requires --project PATH and --transcript PATH")
+    if args.action == "approve-export" and not (args.project and args.export):
+        parser.error("approve-export requires --project PATH and --export PATH")
+    if args.action == "summarize" and not args.project:
+        parser.error("summarize requires --project PATH")
     if args.action == "status":
         for field, value in status(args.state, args.project).items():
             print(f"{field.replace('_', ' ')}: {value if value is not None else 'none'}")

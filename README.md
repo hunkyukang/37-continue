@@ -51,7 +51,7 @@ python continuity.py latest --project <project path>
 | Environment | Support |
 | --- | --- |
 | Linux | Supported, verified end to end with the real Codex client (2026-12-15) |
-| Windows | Partial: core paths and CI pass, fresh hook/scheduled-task installation on a clean machine is **not yet verified** |
+| Windows | Supported: full test suite (204 tests, 16 skipped), fresh hook installation into an isolated profile (run twice, idempotent), and an Antigravity Stop-hook checkpoint save verified on a real Windows machine (2026-12-28). Real-client hook execution and scheduled-task installation are **not yet verified** |
 | macOS | **Unverified** (POSIX paths, never tested) |
 
 What it deliberately does **not** do: no auto-resume, no killing or restarting sessions, no keeping the machine awake, no raw-log auto-upload. Usage detection excludes Claude Code routed through GLM/z.ai or other non-Anthropic hosts.
