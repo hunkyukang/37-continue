@@ -1,12 +1,13 @@
 # 37_continue
 
+**English** · [한국어](README.ko.md)
+
 [![Tests](https://github.com/hunkyukang/37-continue/actions/workflows/test.yml/badge.svg)](https://github.com/hunkyukang/37-continue/actions/workflows/test.yml)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
 ![MIT](https://img.shields.io/badge/license-MIT-green)
 
-[한국어](README.ko.md)
 
-**Engines stop. The handoff stays.** Local, zero-LLM checkpoints for Codex and Claude Code sessions — when quota runs out, context fills up, or a session dies, another AI (or a human) picks up from the last successful checkpoint.
+**Engines stop. The handoff stays.** Local, zero-LLM checkpoints for Codex and Claude Code sessions — when token usage runs out, context fills up, or a session dies, another AI (or a human) picks up from the last successful checkpoint.
 
 If goal mode and Ralph loops are the engine that drives work to completion, 37_continue is the insurance that the handoff survives the engine stopping. It does not judge completion or run autonomously; pair it with goal mode or a Ralph loop for that.
 
@@ -15,7 +16,7 @@ If goal mode and Ralph loops are the engine that drives work to completion, 37_c
 - **Never expires by age** — dormant projects keep their recovery point for months; newest 20 checkpoints per project by default (protected ones may exceed that)
 
 ```text
-Codex quota hit / context full / crash
+Codex token limit hit / context full / crash
         -> local checkpoint (no model call, owner-only files)
         -> Claude Code, a fresh Codex session, or a human picks it up
 ```
@@ -30,7 +31,7 @@ Requires Python 3.10+. Install the hooks once (existing settings are backed up a
 python install_hooks.py
 ```
 
-In Codex, review and trust the hooks once via `/hooks`; untrusted hooks do not run. Then just work. `Stop`/`PreCompact` hooks checkpoint every turn, `SessionStart` surfaces the previous checkpoint in a new session, and at 80% context or 90% quota the agent is asked once to write up `SESSION.md` before you run `/clear` yourself.
+In Codex, review and trust the hooks once via `/hooks`; untrusted hooks do not run. Then just work. `Stop`/`PreCompact` hooks checkpoint every turn, `SessionStart` surfaces the previous checkpoint in a new session, and at 80% context or 90% token usage the agent is asked once to write up `SESSION.md` before you run `/clear` yourself.
 
 ```sh
 python recovery.py --project <project path> --transcript <transcript path>
@@ -58,7 +59,7 @@ What it deliberately does **not** do: no auto-resume, no killing or restarting s
 | --- | --- | --- |
 | Role | Engine that drives work to completion | Insurance for when the engine stops |
 | Setup | A completion condition or a task list (PRD) | Install hooks once; works with interactive sessions as-is |
-| When quota/context runs out | The loop stops inside that tool | Latest checkpoint is already on local disk |
+| When token/context limits hit | The loop stops inside that tool | Latest checkpoint is already on local disk |
 | Next actor | Same tool, next iteration | Codex, Claude Code, or a human |
 | Model call to checkpoint | Varies by tool | **Zero** — offline save |
 | Data leaving the machine | Varies by tool | **None automatically**; explicit export approval only |
@@ -74,9 +75,9 @@ Run `python install_hooks.py` to merge hooks and back up existing settings befor
 | Case | Trigger | Environment variable | Default |
 | --- | --- | --- | --- |
 | 1. Context | Context window usage reaches the threshold | `CONTINUE_CONTEXT_THRESHOLD_PERCENT` | 80% |
-| 2. Quota | The highest usage across known quota windows reaches the threshold | `CONTINUE_QUOTA_THRESHOLD_PERCENT` | 90% |
+| 2. Token usage | The highest usage across known token-usage windows reaches the threshold | `CONTINUE_QUOTA_THRESHOLD_PERCENT` | 90% |
 
-Set either variable to a number greater than 0 and at most 100. An invalid value disables only that threshold. Quota takes priority if both thresholds are reached.
+Set either variable to a number greater than 0 and at most 100. An invalid value disables only that threshold. Token usage takes priority if both thresholds are reached.
 
 At each threshold crossing, the hook asks the agent once to record the current state, decisions, acceptance criteria, open issues and next steps in the project's `SESSION.md`, then stop. Once both readings are known and usage is more than 10 percentage points below each enabled threshold, a later crossing can trigger another instruction in the same session. When a later `Stop` detects a change in the file's contents, it sends one `clear-ready` notice. **Review the notes and run `/clear` manually.** The tool never clears a session, restarts a client or kills a process automatically.
 
