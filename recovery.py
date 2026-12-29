@@ -8,7 +8,7 @@ import errno
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import stat
@@ -20,7 +20,9 @@ import uuid
 
 
 def hidden_process():
-    return {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+    if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+        return {"creationflags": subprocess.CREATE_NO_WINDOW}
+    return {}
 
 
 def run_git(project, *arguments):
@@ -63,6 +65,46 @@ def private_mkdir(path):
         if os.name == "posix":
             os.chmod(directory, 0o700)
     return path
+
+
+def ensure_windows_user_access(path):
+    """Grant the current user modify access to the state tree on Windows.
+
+    Installing from an elevated shell (admin SSH, Run as administrator)
+    creates the state folder with an ACL that only SYSTEM/Administrators
+    can use; hooks later run with the filtered user token and fail with
+    PermissionError. Granting the user's own SID fixes that. Best effort:
+    returns a warning string on failure, None on success or non-Windows.
+    """
+    if os.name != "nt":
+        return None
+    try:
+        # Refuse a redirected state root; /T must not escape through links.
+        path = unlinked(Path(os.path.abspath(str(path))))
+        system_root = os.environ.get("SystemRoot", "")
+        if not PureWindowsPath(system_root).is_absolute():
+            return "SystemRoot is not an absolute path"
+        system32 = Path(system_root) / "System32"
+        whoami = subprocess.run(
+            [str(system32 / "whoami.exe"), "/user", "/fo", "csv", "/nh"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=20, **hidden_process())
+        # Parse only the SID column, and only a real user SID shape, so a
+        # crafted username cannot smuggle in e.g. Everyone (S-1-1-0).
+        fields = re.findall(r'"([^"]*)"', whoami.stdout or "")
+        sid = fields[1] if len(fields) >= 2 else ""
+        if whoami.returncode != 0 or not re.fullmatch(r"S-1-5-21-[0-9-]+", sid):
+            return "could not determine the current user SID"
+        result = subprocess.run(
+            [str(system32 / "icacls.exe"), str(path), "/grant",
+             "*" + sid + ":(OI)(CI)M", "/T", "/Q", "/L"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=60, **hidden_process())
+        if result.returncode != 0:
+            return "icacls failed to grant state folder access"
+    except (OSError, ValueError, NotImplementedError, subprocess.SubprocessError):
+        return "could not run icacls to grant state folder access"
+    return None
 
 
 def records(path):

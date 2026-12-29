@@ -59,7 +59,7 @@ python continuity.py latest --project <프로젝트 경로>
 | 환경 | 지원 |
 | --- | --- |
 | Linux | 지원, 실제 Codex 클라이언트로 전 과정 검증(2026-12-15) |
-| Windows | 지원: 실제 Windows에서 전체 테스트(205개 중 16개 스킵), 격리 프로필에 훅 신규 설치(2회 실행·멱등), Antigravity Stop 훅 체크포인트 저장을 검증(2026-12-28, 전체 테스트는 2026-12-29 재검증). 실제 클라이언트 훅 실행과 예약 작업 설치는 **아직 미검증** |
+| Windows | 지원: 실제 Windows에서 전체 테스트(209개 중 16개 스킵), 격리 프로필에 훅 신규 설치(2회 실행·멱등), Antigravity Stop 훅 체크포인트 저장을 검증(2026-12-28, 전체 테스트는 2026-12-29 재검증). 실제 Windows에서 Codex 클라이언트 훅 실행 검증 완료(2026-12-29): trust 승인 후 Stop 훅이 체크포인트를 만들고 토큰 사용량을 기록함. 예약 작업 설치는 **아직 미검증** |
 | macOS | 지원: GitHub Actions macOS 러너 CI에서 전체 테스트 통과(2026-12-29). 실제 클라이언트 훅 실행은 **아직 미검증** |
 
 의도적으로 하지 않는 것: 자동 resume, 세션 강제 종료·재시작, 절전 방지, 원문 로그 자동 업로드. GLM/z.ai 등 Anthropic 이외 서버로 연결한 Claude Code는 사용량 감지 대상에서 제외한다.
@@ -149,10 +149,10 @@ python continuity.py latest --project <프로젝트 경로>
 ## 검증 상태
 
 - GitHub Actions CI는 Ubuntu와 Windows에서 Python 3.10 및 3.13, macOS에서 Python 3.13으로 테스트를 실행한다.
-- `python3 -m unittest test_recovery test_continuity test_usage`: Linux에서 205개 실행, 200개 통과, 5개 스킵(Windows 전용 및 `pwsh` 필요 테스트). 임시 디렉터리는 Git 작업 트리 밖에 있어야 한다.
+- `python3 -m unittest test_recovery test_continuity test_usage`: Linux에서 209개 실행, 204개 통과, 5개 스킵(Windows 전용 및 `pwsh` 필요 테스트). 임시 디렉터리는 Git 작업 트리 밖에 있어야 한다.
 - 깨끗한 임시 홈에서 훅 설치 → SessionStart/Stop 훅 → 체크포인트 저장 → 새 세션 복구 안내까지 실제 흐름을 확인했다(2026-12-15).
 - Linux에서 실제 Codex 클라이언트(codex-cli 0.177.3)가 훅을 실행하는 것을 확인했다(2026-12-15): Stop 훅이 체크포인트를 만들고, 다음 새 세션 SessionStart 훅이 이전 체크포인트 경로를 컨텍스트에 주입했다. 단, Codex 훅 신뢰 승인이 필요하다. 신뢰 승인 전에는 비대화형 `codex exec`에서 훅이 조용히 실행되지 않았다. 대화형 세션의 `/hooks`에서 검토·승인하라.
-- 훅·예약 작업 신규 설치 경로는 깨끗한 Windows 환경에서 아직 검증되지 않았다.
+- 실제 Windows 프로필에 훅 신규 설치와 실제 Codex Stop 훅 체크포인트 생성을 2026-12-29에 검증했다. 관리자 셸(관리자 SSH, 관리자 권한 실행)에서 설치하면 상태 폴더 ACL에 사용자 계정이 없어 훅이 실패할 수 있는데, 설치기가 사용자 SID에 수정 권한을 부여하도록 고쳤고 훅 실패 시 상태 폴더 옆 `AgentContinuity-hook-errors.log`에 한 줄 남는다. 예약 작업 신규 설치는 깨끗한 Windows 환경에서 아직 검증되지 않았다.
 
 ## 라이선스
 

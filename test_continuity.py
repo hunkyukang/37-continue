@@ -1972,5 +1972,18 @@ class ContinuityTests(unittest.TestCase):
         self.assertEqual(c.read(self.state / "worker-status.json")["errors"], [])
 
 
+    def test_hook_failure_leaves_one_line_log_beside_state(self):
+        state = self.base / "AgentContinuity"
+        with patch("recovery.default_state", return_value=state):
+            c.log_hook_failure(PermissionError("secret path detail"))
+            c.log_hook_failure(ValueError("payload detail"))
+        log = self.base / "AgentContinuity-hook-errors.log"
+        lines = log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertIn("PermissionError", lines[0])
+        self.assertIn("ValueError", lines[1])
+        self.assertNotIn("secret", log.read_text(encoding="utf-8"))
+
+
 if __name__ == "__main__":
     unittest.main()

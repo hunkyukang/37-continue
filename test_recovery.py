@@ -1,6 +1,6 @@
 import json
 import io
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import subprocess
 import sys
 import tempfile
@@ -565,6 +565,42 @@ class RecoveryTests(unittest.TestCase):
                        check=True)
         recovery.checkpoint(self.project, self.transcript(), self.state)
         self.assertFalse(marker.exists())
+
+
+    def test_windows_user_access_grants_current_sid(self):
+        calls = []
+
+        def fake_run(command, **kwargs):
+            calls.append(command)
+            if command[0].endswith("whoami.exe"):
+                return subprocess.CompletedProcess(
+                    command, 0, stdout='"PC\\user","S-1-5-21-1-2-3-1001"\n', stderr="")
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+        with patch.object(recovery.os, "name", "nt"), \
+                patch.object(recovery, "unlinked", lambda path: path), \
+                patch.object(recovery, "Path", PurePosixPath), \
+                patch.dict(recovery.os.environ, {"SystemRoot": "C:/Windows"}), \
+                patch.object(recovery.subprocess, "run", fake_run):
+            self.assertIsNone(recovery.ensure_windows_user_access(self.state))
+        self.assertTrue(calls[1][0].endswith("icacls.exe"))
+        self.assertEqual(calls[1][1], str(self.state))
+        self.assertIn("*S-1-5-21-1-2-3-1001:(OI)(CI)M", calls[1])
+
+    def test_windows_user_access_failure_warns_not_raises(self):
+        def fake_run(command, **kwargs):
+            return subprocess.CompletedProcess(command, 1, stdout="", stderr="denied")
+
+        with patch.object(recovery.os, "name", "nt"), \
+                patch.object(recovery, "unlinked", lambda path: path), \
+                patch.object(recovery, "Path", PurePosixPath), \
+                patch.dict(recovery.os.environ, {"SystemRoot": "C:/Windows"}), \
+                patch.object(recovery.subprocess, "run", fake_run):
+            self.assertIsNotNone(recovery.ensure_windows_user_access(self.state))
+
+    def test_windows_user_access_noop_off_windows(self):
+        with patch.object(recovery.os, "name", "posix"):
+            self.assertIsNone(recovery.ensure_windows_user_access(self.state))
 
 
 if __name__ == "__main__":

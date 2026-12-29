@@ -159,7 +159,18 @@ def trim_config_backups(directory):
 
 
 def main():
-    backup = recovery.state_path() / "config-backups" / (
+    state = recovery.state_path()
+    recovery.private_mkdir(state)
+    # An elevated installer creates state the filtered user token cannot
+    # read; hooks would then fail silently. Grant the user SID access.
+    # Grant on the unresolved default path so a junction/symlink state
+    # root is refused by unlinked() instead of followed.
+    acl_warning = recovery.ensure_windows_user_access(recovery.default_state())
+    if acl_warning:
+        print(f"Warning: {acl_warning} for {state}. If checkpoints do not "
+              "accumulate, grant your user account modify access to that folder.",
+              file=sys.stderr)
+    backup = state / "config-backups" / (
         datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:8])
     install(Path.home() / ".codex/hooks.json", ("SessionStart", "Stop", "PreCompact"),
             "openai", backup)

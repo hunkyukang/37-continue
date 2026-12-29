@@ -37,6 +37,38 @@ def root(state=None):
     return recovery.state_path(state)
 
 
+def log_hook_failure(exc):
+    """Leave one line beside the state folder when a hook run fails.
+
+    The log sits next to (not inside) the state folder because a common
+    failure is the state folder itself being inaccessible, e.g. created
+    by an elevated installer. Only the exception type is recorded, never
+    payload contents. Best effort; capped so it cannot grow unbounded.
+    """
+    with suppress(OSError, ValueError):
+        log = recovery.default_state().parent / "AgentContinuity-hook-errors.log"
+        # Windows has no O_NOFOLLOW; refuse a reparse point up front.
+        if log.exists() and (log.is_symlink() or getattr(
+                log.lstat(), "st_file_attributes", 0)
+                & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)):
+            return
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+        flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(log, flags, 0o600)
+        try:
+            info = os.fstat(fd)
+            # Refuse FIFOs/devices (would block) and hard-linked files
+            # (rotation truncation must never hit an unrelated file).
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+                return
+            if info.st_size > 262_144:
+                os.ftruncate(fd, 0)
+            os.write(fd, (time.strftime("%Y-%m-%dT%H:%M:%S%z")
+                          + " hook failed: " + type(exc).__name__ + "\n").encode())
+        finally:
+            os.close(fd)
+
+
 def project_key(project):
     return hashlib.sha256(os.path.normcase(str(Path(project).resolve())).encode()).hexdigest()[:16]
 
@@ -835,4 +867,6 @@ if __name__ == "__main__":
         # Hook failure never blocks/terminates the user's AI session.
         if sys.stderr:
             print("Continue failed: " + type(exc).__name__, file=sys.stderr)
+        if len(sys.argv) > 1 and sys.argv[1] == "hook":
+            log_hook_failure(exc)
         sys.exit(1)
