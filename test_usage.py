@@ -265,6 +265,23 @@ class UsageTests(unittest.TestCase):
         self.assertEqual(before, {p: p.read_bytes() for p in path.parent.iterdir()})
 
 
+COMPLETE_NOTES = """## Current state
+working
+## Decisions (with rationale)
+chose A because B
+## Rejected alternatives (with rationale)
+rejected C because D
+## Assumptions and constraints
+none
+## Acceptance criteria
+tests pass
+## Unresolved
+none
+## Next steps
+continue
+"""
+
+
 class HandoffTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -303,17 +320,30 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(result["action"], "block")
         self.assertIn("context 80%", result["reason"])
         self.assertIn("SESSION.md", result["reason"])
+        self.assertIn("Rejected alternatives (with rationale)", result["reason"])
+        self.assertIn("relitigate settled", result["reason"])
         before = continuity.read(self.handoff)
         self.assertEqual(before["session_md_sha256"], hashlib.sha256(b"before").hexdigest())
         self.assertEqual(before["phase"], "instructed")
         self.assertFalse(before["notified"])
         self.assertEqual(self.evaluate()["action"], "none")
-        self.notes.write_bytes(b"after")
+        self.notes.write_text(COMPLETE_NOTES)
         self.assertEqual(self.evaluate(active=True)["action"], "ready")
         self.assertEqual(self.evaluate()["action"], "none")
         after = continuity.read(self.handoff)
         self.assertEqual(after, dict(before, phase="ready", notified=True, ready_at=after["ready_at"]))
         self.assertGreater(after["ready_at"], 0)
+
+    def test_incomplete_notes_reminded_once_then_ready_when_complete(self):
+        self.assertEqual(self.evaluate()["action"], "block")
+        self.notes.write_text("## Current state\nonly state, no rationale\n")
+        result = self.evaluate()
+        self.assertEqual(result["action"], "block")
+        self.assertIn("Decisions (with rationale)", result["reason"])
+        self.assertIn("Rejected alternatives (with rationale)", result["reason"])
+        self.assertEqual(self.evaluate()["action"], "none")
+        self.notes.write_text(COMPLETE_NOTES)
+        self.assertEqual(self.evaluate()["action"], "ready")
 
     def test_quota_precedence_and_disabled_threshold(self):
         windows = dict(primary=dict(used_percent=95))
@@ -326,7 +356,7 @@ class HandoffTests(unittest.TestCase):
         for ready in (False, True):
             self.assertEqual(self.evaluate()["action"], "block")
             if ready:
-                self.notes.touch()
+                self.notes.write_text(COMPLETE_NOTES)
                 self.assertEqual(self.evaluate()["action"], "ready")
             for context, quota in ((70, 30), (69, 80), (None, 30), (69, None)):
                 self.assertEqual(self.evaluate(context_percent=context,
@@ -357,7 +387,7 @@ class HandoffTests(unittest.TestCase):
         with patch("usage.time.time", side_effect=[100, 200, 300]):
             self.evaluate()
             self.evaluate(session="other", quota_windows=dict(primary=dict(used_percent=90)))
-            self.notes.touch()
+            self.notes.write_text(COMPLETE_NOTES)
             self.evaluate()
         before = {p: p.read_bytes() for p in self.handoff.parent.iterdir()}
         report = continuity.status(self.state)
@@ -374,7 +404,7 @@ class HandoffTests(unittest.TestCase):
         self.assertIsNone(self.hook(stop_hook_active=True))
         self.assertEqual(self.hook()["decision"], "block")
         self.assertIsNone(continuity.read(self.handoff)["session_md_sha256"])
-        self.notes.write_bytes(b"new")
+        self.notes.write_text(COMPLETE_NOTES)
         self.assertIn("clear-ready", self.hook(stop_hook_active=True)["systemMessage"])
         self.assertIsNone(self.hook())
 

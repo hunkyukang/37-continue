@@ -281,12 +281,68 @@ def summary(record):
                 context_percent=record.get("context_percent"), quota_percent=quota_percent(record))
 
 
-def _session_hash(project):
-    with suppress(OSError, ValueError):
+HANDOFF_SECTIONS = (
+    ("Current state", ("current state", "현재 상태")),
+    ("Decisions (with rationale)", ("decisions (with rationale)", "결정과 이유", "결정 사항과 이유")),
+    ("Rejected alternatives (with rationale)",
+     ("rejected alternatives (with rationale)", "버린 대안과 이유", "기각한 대안과 이유")),
+    ("Assumptions and constraints", ("assumptions and constraints", "전제와 제약", "가정과 제약")),
+    ("Acceptance criteria", ("acceptance criteria", "수용 기준")),
+    ("Unresolved", ("unresolved", "미해결")),
+    ("Next steps", ("next steps", "다음 단계")),
+)
+
+
+def _session_snapshot(project):
+    """Read SESSION.md once; return (sha256 of first 1 MiB, missing sections)."""
+    try:
         path = recovery.unlinked(project / "SESSION.md")
-        if stat.S_ISREG(path.lstat().st_mode):
-            with path.open("rb") as stream:
-                return hashlib.sha256(stream.read(1024 * 1024)).hexdigest()
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        if os.name != "nt" and hasattr(os, "O_DIRECTORY"):
+            directory = os.open(path.anchor, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                for part in path.parent.parts[1:]:
+                    next_directory = os.open(part, os.O_RDONLY | os.O_DIRECTORY
+                                             | getattr(os, "O_NOFOLLOW", 0), dir_fd=directory)
+                    os.close(directory)
+                    directory = next_directory
+                if not stat.S_ISREG(os.stat(path.name, dir_fd=directory,
+                                            follow_symlinks=False).st_mode):
+                    raise OSError
+                descriptor = os.open(path.name, flags, dir_fd=directory)
+            finally:
+                os.close(directory)
+        else:
+            if not stat.S_ISREG(path.lstat().st_mode):
+                raise OSError
+            descriptor = os.open(path, flags)
+        try:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise OSError
+            with os.fdopen(descriptor, "rb") as stream:
+                descriptor = None
+                raw = stream.read(1024 * 1024)
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+    except (OSError, ValueError):
+        return None, [label for label, _ in HANDOFF_SECTIONS]
+    satisfied = set()
+    current = []
+    for line in raw.decode("utf-8", "replace").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            heading = stripped.lstrip("#").strip().lower()
+            current = [label for label, aliases in HANDOFF_SECTIONS
+                       if any(alias in heading for alias in aliases)]
+        elif current and any(character.isalnum() for character in stripped):
+            satisfied.update(current)
+    missing = [label for label, _ in HANDOFF_SECTIONS if label not in satisfied]
+    return hashlib.sha256(raw).hexdigest(), missing
+
+
+def _session_hash(project):
+    return _session_snapshot(project)[0]
 
 
 def handoff_time(data):
@@ -302,7 +358,8 @@ def handoff_time(data):
             or "ready_at" not in data or "session_md_sha256" not in data
             or (ready and _number(data["ready_at"]) is None)
             or (not ready and data["ready_at"] is not None)
-            or (digest is not None and (not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)))):
+            or (digest is not None and (not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)))
+            or ("reminded" in data and not isinstance(data["reminded"], bool))):
         raise ValueError("Invalid handoff")
     return data["ready_at"] if ready else data["instructed_at"]
 
@@ -336,17 +393,37 @@ def evaluate_handoff(state, record, project, stop_hook_active=False):
                 name, value, limit = breach
                 _store(path, dict(**identity, reason=name, phase="instructed",
                                   session_md_sha256=_session_hash(project), instructed_at=time.time(),
-                                  ready_at=None, notified=False))
+                                  ready_at=None, notified=False, reminded=False))
+                headings = "; ".join(label for label, _ in HANDOFF_SECTIONS)
                 reason = (f"Continue: {name} {value:g}% (limit / 기준 {limit:g}%). "
-                          "지금 SESSION.md에 현재 상태, 결정, 수용 기준, 미해결 사항, 다음 단계를 기록하고 "
-                          "새 작업 없이 중단하세요. Update SESSION.md now with current state, decisions, "
-                          "acceptance criteria, unresolved issues and next steps. Do not start new work. Then stop.")
+                          "지금 SESSION.md를 아래 제목으로 정리하세요. 결정만 적지 말고 왜 그 결정을 했는지, "
+                          "버린 대안과 버린 이유, 대화 중에만 오간 전제까지 적어야 다음 세션이 이미 정한 것을 "
+                          f"다시 따지지 않습니다: {headings}. "
+                          "Update SESSION.md now using those headings. Record not just each decision but why it "
+                          "was made, which alternatives were rejected and why, and any assumptions or constraints "
+                          "that only came up in conversation, so the next session does not relitigate settled "
+                          "choices. Exclude secrets, credentials and personal data. "
+                          "Do not start new work. Then stop.")
                 return {"action": "block", "reason": reason}
 
             handoff_time(data)
             if any(data[key] != value for key, value in identity.items()):
                 return none
-            if data["phase"] == "instructed" and _session_hash(project) != data["session_md_sha256"]:
+            digest, missing = _session_snapshot(project)
+            if digest is None and data["session_md_sha256"] is not None:
+                return none
+            if data["phase"] == "instructed" and digest != data["session_md_sha256"]:
+                if missing:
+                    if not data.get("reminded"):
+                        data["reminded"] = True
+                        _store(path, data)
+                        return {"action": "block", "reason": (
+                            "Continue: SESSION.md changed but is missing handoff sections: "
+                            + "; ".join(missing) + ". 결정의 이유와 버린 대안의 이유까지 채워야 "
+                            "다음 세션이 이미 정한 것을 다시 따지지 않습니다. Add the missing sections, "
+                            "including why each decision was made and why alternatives were rejected. "
+                            "Do not start new work. Then stop.")}
+                    return none
                 data.update(phase="ready", ready_at=time.time(), notified=True)
                 _store(path, data)
                 return {"action": "ready"}
