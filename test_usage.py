@@ -265,8 +265,14 @@ class UsageTests(unittest.TestCase):
         self.assertEqual(before, {p: p.read_bytes() for p in path.parent.iterdir()})
 
 
-COMPLETE_NOTES = """## Current state
+COMPLETE_NOTES = """## Goal
+ship it
+## Current state
 working
+## Done (with evidence)
+tests passed
+## Failed attempts
+none
 ## Decisions (with rationale)
 chose A because B
 ## Rejected alternatives (with rationale)

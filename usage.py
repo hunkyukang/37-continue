@@ -282,7 +282,10 @@ def summary(record):
 
 
 HANDOFF_SECTIONS = (
+    ("Goal", ("goal", "목표")),
     ("Current state", ("current state", "현재 상태")),
+    ("Done (with evidence)", ("done (with evidence)", "완료와 증거", "완료한 것과 증거")),
+    ("Failed attempts", ("failed attempts", "실패한 시도")),
     ("Decisions (with rationale)", ("decisions (with rationale)", "결정과 이유", "결정 사항과 이유")),
     ("Rejected alternatives (with rationale)",
      ("rejected alternatives (with rationale)", "버린 대안과 이유", "기각한 대안과 이유")),
@@ -402,7 +405,9 @@ def evaluate_handoff(state, record, project, stop_hook_active=False):
                           "Update SESSION.md now using those headings. Record not just each decision but why it "
                           "was made, which alternatives were rejected and why, and any assumptions or constraints "
                           "that only came up in conversation, so the next session does not relitigate settled "
-                          "choices. Exclude secrets, credentials and personal data. "
+                          "choices. For Done, cite the evidence (tests run, commits) so finished work is not "
+                          "redone or re-verified; for Failed attempts, keep the error text so the same dead "
+                          "end is not retried. Exclude secrets, credentials and personal data. "
                           "Do not start new work. Then stop.")
                 return {"action": "block", "reason": reason}
 
