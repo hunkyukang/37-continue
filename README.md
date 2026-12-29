@@ -51,8 +51,8 @@ python continuity.py latest --project <project path>
 | Environment | Support |
 | --- | --- |
 | Linux | Supported, verified end to end with the real Codex client (2026-12-15) |
-| Windows | Supported: full test suite (204 tests, 16 skipped), fresh hook installation into an isolated profile (run twice, idempotent), and an Antigravity Stop-hook checkpoint save verified on a real Windows machine (2026-12-28). Real-client hook execution and scheduled-task installation are **not yet verified** |
-| macOS | Supported: full test suite passes on GitHub Actions macOS runners in CI (2026-12-28). Real-client hook execution is **not yet verified** |
+| Windows | Supported: full test suite (205 tests, 16 skipped), fresh hook installation into an isolated profile (run twice, idempotent), and an Antigravity Stop-hook checkpoint save verified on a real Windows machine (2026-12-28, suite re-verified 2026-12-29). Real-client hook execution and scheduled-task installation are **not yet verified** |
+| macOS | Supported: full test suite passes on GitHub Actions macOS runners in CI (2026-12-29). Real-client hook execution is **not yet verified** |
 
 What it deliberately does **not** do: no auto-resume, no killing or restarting sessions, no keeping the machine awake, no raw-log auto-upload. Usage detection excludes Claude Code routed through GLM/z.ai or other non-Anthropic hosts.
 
@@ -141,8 +141,8 @@ At each threshold crossing, the hook asks the agent once to organize the project
 
 ## Verification status
 
-- GitHub Actions CI runs the test suite on Ubuntu and Windows with Python 3.10 and 3.13.
-- `python3 -m unittest test_recovery test_continuity test_usage`: 201 tests on Linux, 196 passed, 5 skipped (Windows-only tests and tests requiring `pwsh`). The temporary directory must be outside Git worktrees.
+- GitHub Actions CI runs the test suite on Ubuntu and Windows with Python 3.10 and 3.13, plus macOS with Python 3.13.
+- `python3 -m unittest test_recovery test_continuity test_usage`: 205 tests on Linux, 200 passed, 5 skipped (Windows-only tests and tests requiring `pwsh`). The temporary directory must be outside Git worktrees.
 - Verified end to end in a clean temporary home: hook install, SessionStart/Stop hooks, checkpoint save, and previous-checkpoint surfacing in a new session (2026-12-15).
 - Verified on Linux with the real Codex client (codex-cli 0.177.3, 2026-12-15): the Stop hook created a checkpoint and the next session's SessionStart hook injected the previous checkpoint path into context. Codex hook trust approval is required; before approval, hooks silently did not run under non-interactive `codex exec`. Review and approve them via `/hooks` in an interactive session.
 - Fresh hook/scheduled-task installation on a clean Windows machine is not yet verified.
